@@ -21,10 +21,17 @@ const BUILD = new URL('../dist/server/server.js', import.meta.url)
 const PORT = Number(process.env.PORT ?? 9005)
 const HOST = process.env.HOST ?? '127.0.0.1'
 
-/** One core is left to the parent, which with round-robin accepts every connection first. */
-const WORKERS = Number(process.env.WEB_WORKERS ?? Math.max(1, Math.min(4, availableParallelism() - 1)))
+/**
+ * One core is left to the parent, which with round-robin accepts every connection first.
+ *
+ * `||`, because .env.example ships `WEB_WORKERS=` and blank means the default. A literal 0
+ * means no workers at all: this process is the parent and the server both. That is how the
+ * installed app and `npm start` run it (desktop/), where a laptop has one person to serve and a
+ * second copy of the bundle in memory buys nothing.
+ */
+const WORKERS = Number(process.env.WEB_WORKERS || Math.max(1, Math.min(4, availableParallelism() - 1)))
 
-if (cluster.isPrimary) {
+if (cluster.isPrimary && WORKERS) {
   /*
    * Round-robin, said out loud. It is already the default on Linux, but not on Windows,
    * where the OS decides and in practice hands one worker everything — so a developer

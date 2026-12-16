@@ -32,7 +32,7 @@
  */
 import * as z from 'zod'
 import { held, open as openAttachment } from './attachments.ts'
-import { all, asSystem, one, run, tx, withWorkspace } from './db.ts'
+import { all, asSystem, one, outside, run, tx, withWorkspace } from './db.ts'
 import { available, structured } from './llm.ts'
 import { configured as embeddingsOn, embed, lessonText, toVector } from './embed.ts'
 import { retrieve } from './retrieve.ts'
@@ -2864,7 +2864,7 @@ export async function examplesFor(
   /** What the placeholders in these examples stand for, for the person being answered now. */
   vars: Record<string, string> = {},
 ): Promise<Example[]> {
-  const [vector] = (await embed([question])) ?? []
+  const [vector] = (await outside(() => embed([question]))) ?? []
   if (vector)
     return withResources(
       workspaceId,
@@ -3229,7 +3229,7 @@ export async function editExample(
   const answer = (patch.answer ?? lesson.answer).trim().slice(0, 4000)
   if (!question || !answer) throw new Error('An example needs both a question and an answer.')
 
-  const [vector] = (await embed([lessonText({ kind: 'example', question, answer })])) ?? []
+  const [vector] = (await outside(() => embed([lessonText({ kind: 'example', question, answer })]))) ?? []
   await run(
     `UPDATE lessons SET question = ?, answer = ?, embedding = ?::vector WHERE workspace_id = ? AND id = ?`,
     question,

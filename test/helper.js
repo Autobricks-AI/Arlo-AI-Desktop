@@ -86,6 +86,11 @@ export async function useSchema(name) {
     schema,
     /** The app role's connection string, for the tests that must be subject to RLS. */
     appUrl: APP,
+    /** Telegram, minus the phone call: a reply is recorded and goes nowhere. */
+    async mute() {
+      const { CHANNELS } = await import('../src/server/channels/index.ts')
+      CHANNELS.telegram = { ...CHANNELS.telegram, send: async () => null }
+    },
     async drop() {
       await close()
       const c = new pg.Client({ connectionString: HOST })

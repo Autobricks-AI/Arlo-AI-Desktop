@@ -22,3 +22,5 @@ uploads
 .tmp.drivedownload
 certs
 .media
+# The installed app's shell, its own node_modules included.
+desktop

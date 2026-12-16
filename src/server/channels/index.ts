@@ -12,7 +12,8 @@
  */
 import type { Cite, Conversation } from '../conversations.ts'
 import { get, record, removeUnreachable, setStatus } from '../conversations.ts'
-import { all, run } from '../db.ts'
+import { publicBase } from '../address.ts'
+import { all, outside, run } from '../db.ts'
 import { REPLY, take } from '../throttle.ts'
 import * as email from './email.ts'
 import * as telegram from './telegram.ts'
@@ -72,9 +73,8 @@ export const partition = (files: Sendable[], cap = Infinity) => ({
  * be made to say it twice.
  */
 export function append(text: string, files: Sendable[]): string {
-  const base = (process.env.PUBLIC_URL || 'http://127.0.0.1:9005').replace(/\/+$/, '')
   const lines = files
-    .map((f) => ({ title: f.title, address: addressOf(f as never, base) }))
+    .map((f) => ({ title: f.title, address: addressOf(f as never, publicBase()) }))
     .filter((f) => f.address && !text.includes(f.address))
     .map((f) => `${f.title}: ${f.address}`)
   return lines.length ? `${text}\n\n${lines.join('\n')}` : text
@@ -84,9 +84,10 @@ export function append(text: string, files: Sendable[]): string {
  * Every channel that can carry a reply.
  *
  * ponytail: a plain object, not a registry with registration calls. There will be four or
- * five of these ever, and they are all in this directory.
+ * five of these ever, and they are all in this directory. Exported for the tests, which
+ * swap a `send` for one that goes nowhere.
  */
-const CHANNELS: Record<string, Channel> = { web, telegram, whatsapp, email }
+export const CHANNELS: Record<string, Channel> = { web, telegram, whatsapp, email }
 
 export const channelFor = (id: string): Channel | undefined => CHANNELS[id]
 export const channels = () => Object.values(CHANNELS)
@@ -110,8 +111,8 @@ export type Delivered = {
  *
  * The rate limit is per workspace and it is not decoration. Two things it stops: an agent
  * that ends up answering its own message, and a hostile sender running up the model bill
- * or getting a WhatsApp number banned for spam. It refuses *before* the send, so the
- * refusal costs nothing.
+ * or getting a WhatsApp number banned for spam. It refuses after the reply is filed and
+ * before it is sent, so a refused answer is still in the thread for whoever picks it up.
  */
 export async function deliver(
   workspaceId: number,
@@ -124,10 +125,6 @@ export async function deliver(
     files = [],
   }: { author?: string; cited?: Cite[] | null; speaker?: 'team' | 'bot'; files?: Sendable[] } = {},
 ): Promise<Delivered> {
-  const wait = await take(`reply:${workspaceId}`, REPLY)
-  if (wait)
-    return { ok: false, messageId: null, error: `Rate limited: ${Math.ceil(wait / 1000)}s before the next reply` }
-
   const channel = channelFor(conversation.channel)
   if (!channel) return { ok: false, messageId: null, error: `No channel called "${conversation.channel}"` }
 
@@ -183,8 +180,19 @@ export async function deliver(
         externalRef: `resource:${f.token}`,
       })
 
+  const wait = await take(`reply:${workspaceId}`, REPLY)
+  if (wait)
+    return {
+      ok: false,
+      messageId: message?.id ?? null,
+      error: `Rate limited: ${Math.ceil(wait / 1000)}s before the next reply`,
+      body,
+    }
+
   try {
-    const externalId = await channel.send(conversation, body, attachable)
+    // Out of the transaction for the send: the channel can take a while to answer, and the
+    // connection should not be held for it.
+    const externalId = await outside(() => channel.send(conversation, body, attachable))
     // Stamped after the fact, because it does not exist until the channel has accepted the
     // message. It is what makes our own message recognisable when the channel echoes it
     // back to us — otherwise the socket channels file their own replies as new questions.
@@ -284,11 +292,9 @@ export const stats = (workspaceId: number) =>
 export type Connection = { channel: string; connection: string; connector: string; label: string }
 
 export async function connections(workspaceId: number): Promise<Connection[]> {
-  const [widgets, bots, mailboxes] = await Promise.all([
-    web.list(workspaceId),
-    telegram.list(workspaceId),
-    email.list(workspaceId),
-  ])
+  const widgets = await web.list(workspaceId)
+  const bots = await telegram.list(workspaceId)
+  const mailboxes = await email.list(workspaceId)
 
   return [
     ...widgets.map((w) => ({ channel: 'web', connection: w.id, connector: 'web', label: w.label })),

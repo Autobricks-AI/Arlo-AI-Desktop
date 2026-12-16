@@ -1,4 +1,5 @@
 import { createFileRoute, redirect } from '@tanstack/react-router'
+import { chosenBase } from '../server/address'
 import { PROVIDERS, exchange, redirectUrl } from '../server/oauth'
 import { redeem } from '../server/oauthstate'
 
@@ -22,7 +23,7 @@ import { redeem } from '../server/oauthstate'
  */
 
 const base = (request: Request) => {
-  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/+$/, '')
+  if (chosenBase()) return chosenBase()
   const url = new URL(request.url)
   const proto = request.headers.get('x-forwarded-proto')?.split(',')[0].trim() ?? url.protocol.slice(0, -1)
   return `${proto}://${url.host}`

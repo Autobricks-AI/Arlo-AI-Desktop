@@ -132,7 +132,7 @@ export function WhatsAppModal({
             <p className="note" style={{ marginTop: 0 }}>
               {!busy && account.status === 'off' ? (
                 <>
-                  That code expired before it was scanned.{' '}
+                  {account.error || 'That code expired before it was scanned.'}{' '}
                   <button className="ghost small" onClick={() => go(() => reopen(account.id))}>
                     Get a new code
                   </button>

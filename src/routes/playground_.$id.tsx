@@ -220,8 +220,8 @@ function Session({ bot }: { bot: Bot }) {
           )}
           {turns.map((t, i) => (
             /*
-              `in` is you and `out` is the bot — the way round the widget has it, and the
-              opposite of the inbox, where `out` is the team. Each bubble says who is speaking
+              `in` is you and `out` is the bot — the opposite of
+              the inbox, where `out` is the team. Each bubble says who is speaking
               so nobody reads a test as having answered a real customer.
             */
             <div className={`bubble ${t.direction}`} key={i}>

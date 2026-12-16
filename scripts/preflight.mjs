@@ -71,7 +71,7 @@ else
   )
 
 if (process.env.PUBLIC_URL) ok('PUBLIC_URL', process.env.PUBLIC_URL)
-else warn('PUBLIC_URL', 'not set: widget snippets and webhook addresses fall back to the request host')
+else warn('PUBLIC_URL', 'not set: addresses are for this computer only, unless one is saved in Settings')
 
 /*
  * Pool sizing, said out loud rather than left to be discovered under load.

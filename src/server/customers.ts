@@ -66,7 +66,7 @@ export type Patch = Partial<
 /** What a channel knows about whoever just wrote in. All of it optional but the id. */
 export type Identity = {
   channel: string
-  /** The channel's own id for them: phone number, chat id, email address, widget token. */
+  /** The channel's own id for them: phone number, chat id, email address. */
   externalId: string
   name?: string | null
   email?: string | null
@@ -90,9 +90,8 @@ export async function identify(workspaceId: number, id: Identity): Promise<Custo
   /*
    * Serialized on the identity, not on the workspace.
    *
-   * `withWorkspace()` holds one transaction open for the whole inbound pipeline — retrieval,
-   * the model call, the outbound send — which for a busy channel is multiple seconds. Two
-   * calls for the *same brand-new* identity (a customer's own message racing a WhatsApp
+   * An inbound message is one transaction until the model is asked (see `outside` in db.ts),
+   * and nothing it wrote can be seen before then. Two calls for the *same brand-new* identity (a customer's own message racing a WhatsApp
    * from-me mirror of something sent from the connected phone moments later, say) can both
    * run the SELECT below before either commits, both see nothing, and both insert a customer
    * row. `customer_identities` has a primary key that stops the identity itself splitting,
@@ -202,6 +201,30 @@ async function touch(workspaceId: number, customerId: number, id: Identity) {
   if (id.email?.trim()) await addPoint(workspaceId, customerId, 'email', id.email)
   if (id.phone?.trim()) await addPoint(workspaceId, customerId, 'phone', id.phone)
 }
+
+/**
+ * A channel has learnt what somebody is called, some time after they first appeared.
+ *
+ * Only over a blank, or over `was`, which is what the same channel called them before. A name
+ * a person typed is neither, so it stays. Not `touch`, which would also mark every contact on
+ * a phone as seen a moment ago the first time its address book arrived.
+ */
+export const rename = (workspaceId: number, id: number, name: string, was: string | null = null) =>
+  run(
+    `UPDATE customers
+        SET name = ?,
+            first_name = CASE WHEN name IS NULL THEN COALESCE(first_name, (split_person_name(?))[1]) ELSE (split_person_name(?))[1] END,
+            last_name  = CASE WHEN name IS NULL THEN COALESCE(last_name,  (split_person_name(?))[2]) ELSE (split_person_name(?))[2] END
+      WHERE workspace_id = ? AND id = ? AND (name IS NULL OR name = ?)`,
+    name,
+    name,
+    name,
+    name,
+    name,
+    workspaceId,
+    id,
+    was,
+  )
 
 /**
  * Forget somebody entirely.

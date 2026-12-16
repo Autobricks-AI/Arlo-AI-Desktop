@@ -1,11 +1,11 @@
 # Operating it
 
 The README gets Arlo running on your own machine, where `docker compose up -d` and a
-loopback port are the whole story. This file is for the case where that is not enough: the
-container is on a VPS, a home server or a NAS, and somebody other than you can reach it.
+loopback port are the whole story. This file is for the case where that is not enough: Arlo
+is on a VPS, a home server or a NAS, and somebody other than you can reach it.
 
-Nothing here replaces the install. It is the same image and the same Compose file:
-substitute your own hostname.
+Nothing here replaces the install. It is the same Arlo: substitute your own hostname. In order:
+install it, change the password, keep it running, put a proxy in front, tell it its address.
 
 ---
 
@@ -21,6 +21,19 @@ port publishing bypasses the host firewall, so changing `127.0.0.1:9005:9005` to
 genuinely exposes the app (with no certificate and no proxy), to everything that can route
 to the machine.
 
+## Keeping it running
+
+| Installed with | Runs in the background, and starts with the computer |
+|---|---|
+| **Docker** | Already. Docker itself has to start too: `sudo systemctl enable docker`, which most installs have done |
+| **npm on Linux** | `npm run background`, from an account that is not root. Run it again after an update |
+| **The app, Windows or Mac** | **Settings → Keep Arlo running → Open when I sign in to this computer** |
+
+The app starts when somebody signs in, not before. A Windows server that restarts itself for
+updates sits at the sign-in screen, so turn on automatic sign-in there
+([Autologon](https://learn.microsoft.com/sysinternals/downloads/autologon), from Microsoft).
+A computer that goes to sleep stops answering until it wakes.
+
 ## The reverse proxy
 
 Terminate TLS at the proxy and forward to `127.0.0.1:9005`. `server/prod.mjs` passes
@@ -34,20 +47,34 @@ arlo.example.com {
 }
 ```
 
+No domain, or a computer behind a home router? A tunnel does the same job, such as
+`cloudflared` or Tailscale Funnel, pointed at `http://127.0.0.1:9005`.
+
 **This is also where authentication goes.** Basic auth at the proxy, an identity-aware
 proxy, or a tailnet: any of them is more than the app provides on its own.
 
-## `PUBLIC_URL`
+## The address
 
-Set it in `.env` to the address a browser will actually type, and restart:
+Put the address a browser will actually type in **Settings → Address**. It applies everywhere
+at once, with no restart: links in replies, the chat tag, mailbox sign-in, coding agents and
+Telegram webhooks. Arlo then tries it, and says whether it got back to itself.
 
-```ini
-PUBLIC_URL=https://arlo.example.com
-```
+It will not take one while the password is still `arlo`. Afterwards, copy the chat tag to your
+website again, and add `https://arlo.example.com/api/oauth/gmail` (or `/outlook`) to the redirect
+addresses of your own Google or Microsoft app.
 
-The widget snippet, Telegram webhook addresses and OAuth redirects are all built from it, so
-a wrong value does not fail loudly: it produces addresses nobody can reach. It is also what
-lets Telegram use a webhook instead of polling; see `TELEGRAM_POLLING` in `.env.example`.
+`PUBLIC_URL` in `.env` does the same, and counts for as long as the box in Settings is blank.
+A public address is also what lets Telegram use a webhook instead of polling; see
+`TELEGRAM_POLLING` in `.env.example`.
+
+## Coding agents
+
+The MCP server is on the same port, at `/mcp`, so it comes with the proxy and needs two
+things from it. The address above has to be right, because an agent refuses to sign in to a server
+that gives a different address from the one it was told. And the agent signs in with an
+`Authorization: Bearer` header, which basic auth at the proxy would overwrite: use a tailnet
+instead, or leave basic auth off `/mcp`, `/oauth/register`, `/oauth/token` and
+`/.well-known/oauth-*`. Arlo checks a token or a password itself on everything those reach.
 
 ## The database connection
 
@@ -69,8 +96,9 @@ Reports what is configured and what is not: the database roles, whether the app 
 bypass row-level security (it must not), TLS on the database connection, and whether the
 port is private. It is read-only.
 
-Then, by hand: open it, sign in, upload a document, and ask the widget a question. The tests
-are all server-side and say nothing about whether the thing works in a browser.
+Then, by hand: open it, sign in, upload a document, and ask a chatbot about it in the
+Playground. The tests are all server-side and say nothing about whether the thing works in a
+browser.
 
 ## Upgrading
 

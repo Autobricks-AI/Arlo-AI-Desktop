@@ -1,0 +1,15 @@
+{
+  "name": "arlo-desktop-app",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Packages Arlo Desktop as an installer. Apart from the main package.json so that a server or Docker build never downloads Electron.",
+  "scripts": {
+    "build": "node build.mjs",
+    "smoke": "node smoke.mjs"
+  },
+  "devDependencies": {
+    "@tesseract.js-data/eng": "1.0.0",
+    "electron-builder": "26.18.0"
+  }
+}

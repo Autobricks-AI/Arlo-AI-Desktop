@@ -5,8 +5,6 @@ import * as catalogue from './catalogue.ts'
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
 import { getRequest, setResponseHeader } from '@tanstack/react-start/server'
 import { SIGN_IN, enforce } from './throttle.ts'
-import { seal } from './secrets.ts'
-import { writeEnv } from './envfile.ts'
 import { DEFAULT_PASSWORD, DEFAULT_USER } from '../types.ts'
 
 export { close } from './db.ts'
@@ -75,11 +73,9 @@ const token = () => randomBytes(32).toString('base64url')
  * It used to insert the workspace, then open a *separate* scope to seed it — and
  * `withWorkspace` checks out its own connection rather than joining the caller's. So the seed
  * ran somewhere that could not necessarily see the row it was seeding, and the first insert
- * that referenced it died on
- * "insert or update on table web_widgets violates foreign key constraint". Worse than the
- * error: the workspace row itself had already committed, so the failure left a workspace with
- * no widget, no knowledge bases and no board — one that looks real on the list and does
- * nothing.
+ * that referenced it died on a foreign key. Worse than the error: the workspace row itself
+ * had already committed, so the failure left a workspace with no widget, no knowledge bases and no
+ * calendar — one that looks real on the list and does nothing.
  *
  * `asSystem` rather than `withWorkspace` because there is genuinely no workspace yet — this
  * is the call that makes one, so there is nothing for RLS to scope to until it returns. Every
@@ -93,6 +89,7 @@ export async function createWorkspace(name: string, ownerId: number) {
       token(),
     )
     await join(ownerId, id, 'owner')
+
     // The one channel that needs nothing from anybody else, so a new workspace has a
     // working snippet to paste before it has connected a thing. More on Connectors.
     await web.add(id, 'Website')
@@ -113,15 +110,15 @@ export async function createWorkspace(name: string, ownerId: number) {
     /*
      * Deliberately no chatbot.
      *
-     * There used to be one called Arlo, connected to the customer-facing bases, so the
-     * widget snippet worked the moment it was pasted. The cost of that convenience is a bot
+     * There used to be one called Arlo, connected to the customer-facing bases, so a
+     * channel worked the moment it was connected. The cost of that convenience is a bot
      * nobody decided to have: it carries the product's name rather than the company's, it is
      * pointed at bases somebody else chose, and it starts answering strangers before anyone
      * has read a word of what it will say. A workspace that has not made a chatbot has not
      * agreed to have one talking.
      *
      * Nothing breaks in the meantime. `routeTo` only ever returns an explicitly assigned
-     * bot, so an unassigned widget files the question and waits for a person — which is
+     * bot, so an unassigned channel files the question and waits for a person — which is
      * exactly what should happen until somebody sets one up.
      */
 
@@ -136,59 +133,6 @@ export const join = (userId: number, workspaceId: number, role = 'member') =>
     workspaceId,
     role,
   )
-
-/**
- * What the Settings page shows: which provider, and whether a key is already on file.
- * Never the key itself.
- *
- * `hasKey` has to answer the same question `resolveProvider` in `llm.ts` does, which is
- * "will a question get answered", not "is there a row in this column". Those came apart on
- * a rebuilt container: `.env` is bind-mounted and the volume is not, so a key saved before
- * the rebuild still answers every question while the database column is empty. Settings
- * said to paste a key that was already working.
- *
- * `fromEnv` is the difference between the two, and the page says so rather than claiming
- * the environment copy was "saved encrypted here" — it was not, and Save is what makes it so.
- */
-export async function providerSettings(
-  workspaceId: number,
-): Promise<{ provider: 'default' | 'autobricks'; hasKey: boolean; fromEnv: boolean }> {
-  const ws = await one<{ llm_provider: string; autobricks_key_enc: string | null }>(
-    `SELECT llm_provider, autobricks_key_enc FROM workspaces WHERE id = ?`,
-    workspaceId,
-  )
-  const stored = !!ws?.autobricks_key_enc
-  const inEnv = !!process.env.AUTOBRICKS_API_KEY
-  return {
-    provider: ws?.llm_provider === 'autobricks' || inEnv ? 'autobricks' : 'default',
-    hasKey: stored || inEnv,
-    fromEnv: !stored && inEnv,
-  }
-}
-
-/**
- * Save the Autobricks key.
- *
- * Two places, deliberately. The database copy is encrypted with SECRET_KEY and is what
- * `llm.ts` reads on every call. The `.env` copy is what survives `docker compose down -v`,
- * and what somebody looking at their own configuration expects to find — a key that existed
- * only inside a volume would vanish with the volume and take every bot with it.
- *
- * The cost of the second copy, said plainly: the key is then in plaintext on disk. That is
- * the same file already holding the database passwords, on a machine whose owner is the only
- * account — but it is a real difference from encrypted-at-rest, and the reason `.env` is
- * gitignored twice over.
- */
-export async function setProvider(workspaceId: number, autobricksKey: string) {
-  const key = autobricksKey.trim()
-  if (!key) throw new Error('Paste a key')
-  await run(
-    `UPDATE workspaces SET llm_provider = 'autobricks', autobricks_key_enc = ? WHERE id = ?`,
-    seal(key),
-    workspaceId,
-  )
-  await writeEnv('AUTOBRICKS_API_KEY', key)
-}
 
 // ---------------------------------------------------------------- the account
 
@@ -250,6 +194,8 @@ export async function changeCredentials(
   userId: number,
   currentPassword: string,
   next: { username?: string; password?: string },
+  /** The session asking, which stays open: whoever holds it has just proved the password. */
+  keep: string | null = null,
 ) {
   const row = await one<{ password_hash: string | null }>(`SELECT password_hash FROM users WHERE id = ?`, userId)
   if (!row?.password_hash || !verify(currentPassword, row.password_hash))
@@ -267,7 +213,7 @@ export async function changeCredentials(
     if (next.password.length < 4) throw new Error('Use at least four characters')
     await run(`UPDATE users SET password_hash = ? WHERE id = ?`, hash(next.password), userId)
     // Every other session is now one somebody signed into with the old password.
-    await run(`DELETE FROM sessions WHERE user_id = ?`, userId)
+    await run(`DELETE FROM sessions WHERE user_id = ? AND token <> ?`, userId, keep ?? '')
   }
 }
 
@@ -345,7 +291,10 @@ async function theAccount() {
 }
 
 /**
- * Check a username and password, and open a session if they are right.
+ * Check a username and password, and say whose they are.
+ *
+ * Two callers: `signIn` below, which opens a browser session with the answer, and the page
+ * in mcpauth.ts that signs a coding agent in, which must not.
  *
  * Rate-limited per username *and* per caller before the hash is even computed. With a
  * documented default credential that is not a nicety: it is what stops somebody who can
@@ -353,13 +302,8 @@ async function theAccount() {
  *
  * The same refusal either way. Saying which half was wrong tells somebody probing whether
  * a username exists, and on a one-account build that is the whole question.
- *
- * Returns the token rather than writing the cookie, and `startSession` below does that —
- * the same split `mintCode` and the admin functions used, and for the same reason: a
- * function that reaches for the request itself cannot be tested without faking one, and
- * this is the function most worth testing in the file.
  */
-export async function signIn(username: string, password: string, ip = 'unknown') {
+export async function checkPassword(username: string, password: string, ip = 'unknown') {
   const u = normalise(username)
   await enforce(`signin:${u}`, SIGN_IN, 'sign-in attempts')
   await enforce(`signin:ip:${ip}`, SIGN_IN, 'sign-in attempts')
@@ -378,16 +322,28 @@ export async function signIn(username: string, password: string, ip = 'unknown')
     row.id,
   )
   if (!member) throw new Error('That account is in no workspace')
+  return { userId: row.id, workspaceId: member.workspace_id }
+}
 
+/**
+ * Check a username and password, and open a session if they are right.
+ *
+ * Returns the token rather than writing the cookie, and `startSession` below does that —
+ * the same split `mintCode` and the admin functions used, and for the same reason: a
+ * function that reaches for the request itself cannot be tested without faking one, and
+ * this is the function most worth testing in the file.
+ */
+export async function signIn(username: string, password: string, ip = 'unknown') {
+  const { userId, workspaceId } = await checkPassword(username, password, ip)
   const token = randomBytes(32).toString('base64url')
   await run(
     `INSERT INTO sessions (token, user_id, workspace_id, expires_at) VALUES (?,?,?,?)`,
     token,
-    row.id,
-    member.workspace_id,
+    userId,
+    workspaceId,
     expiry(),
   )
-  return { userId: row.id, workspaceId: member.workspace_id, token }
+  return { userId, workspaceId, token }
 }
 
 /** Put the token in the browser. Separate from `signIn` because this one needs a request. */
@@ -408,8 +364,17 @@ export async function signOut() {
  */
 export async function sessionFrom(request: Request): Promise<Session | null> {
   const t = readCookie(request)
-  if (!t) return null
+  return t ? sessionBy(t, 'browser') : null
+}
 
+/**
+ * The session a token opens, for the kind of caller presenting it.
+ *
+ * `kind` is a boundary and not a label. A coding agent's row lives in the same table, and
+ * without the check a stored agent token would work as a browser cookie, and a cookie as an
+ * agent's token.
+ */
+export async function sessionBy(token: string, kind: 'browser' | 'agent'): Promise<Session | null> {
   const row = await one<{
     user_id: number
     workspace_id: number
@@ -421,8 +386,9 @@ export async function sessionFrom(request: Request): Promise<Session | null> {
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        JOIN workspaces w ON w.id = s.workspace_id
-      WHERE s.token = ? AND s.expires_at > now()`,
-    t,
+      WHERE s.token = ? AND s.expires_at > now() AND (s.client IS NOT NULL) = ?`,
+    token,
+    kind === 'agent',
   )
   if (!row) return null
 
@@ -450,6 +416,7 @@ export async function authenticate(
 }
 
 export const currentSession = () => sessionFrom(getRequest())
+export const currentToken = () => readCookie(getRequest())
 
 /** Every workspace-scoped query goes through this, so none of them can forget. */
 export async function requireSession(): Promise<Session> {

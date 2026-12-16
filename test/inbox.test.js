@@ -21,19 +21,20 @@ const resources = await import('../src/server/resources.ts')
 const attachments = await import('../src/server/attachments.ts')
 const { BOT_AUTHOR } = await import('../src/types.ts')
 test.after(() => db_.drop())
+await db_.mute()
 
 const ws = (await auth.provisionUser('inbox@example.com')).workspaceId
 const other = (await auth.provisionUser('inbox-other@example.com')).workspaceId
 
-/** A thread with one question in it, on the web widget — whose "send" is the recording. */
+/** A thread with one question in it, on a channel whose "send" is the recording. */
 let visitors = 0
 async function threadWith(text) {
   await throttle.reset()
   // A visitor of its own per thread: one reused id is one reused conversation, and a test
   // that silently shares a thread with the one before it proves nothing.
   const visitor = String(++visitors).padStart(24, 'v')
-  const customer = await customers.identify(ws, { channel: 'web', externalId: visitor })
-  const conversation = await convo.open(ws, customer.id, 'web', `w1:${visitor}`)
+  const customer = await customers.identify(ws, { channel: 'telegram', externalId: visitor })
+  const conversation = await convo.open(ws, customer.id, 'telegram', `w1:${visitor}`)
   await convo.record(ws, conversation.id, { direction: 'in', body: text })
   return conversation
 }
@@ -138,15 +139,15 @@ test('an empty reply and another workspace s thread are both refused', async () 
 })
 
 test('the inbox lists every channel, newest first', async () => {
-  const web = await threadWith('from the website')
-  const customer = await customers.identify(ws, { channel: 'telegram', externalId: '4242' })
-  const tg = await convo.open(ws, customer.id, 'telegram', 'bot1:777')
-  await convo.record(ws, tg.id, { direction: 'in', body: 'from telegram' })
+  const tg = await threadWith('from telegram')
+  const customer = await customers.identify(ws, { channel: 'email', externalId: '4242' })
+  const mail = await convo.open(ws, customer.id, 'email', 'box1:777')
+  await convo.record(ws, mail.id, { direction: 'in', body: 'from a mailbox' })
 
   const { rows } = await convo.inbox(ws)
-  assert.equal(rows[0].id, tg.id, 'the most recent thread comes first')
-  assert.ok(rows.some((r) => r.id === web.id && r.channel === 'web'))
-  assert.equal(rows.find((r) => r.id === tg.id).last_body, 'from telegram')
+  assert.equal(rows[0].id, mail.id, 'the most recent thread comes first')
+  assert.ok(rows.some((r) => r.id === tg.id && r.channel === 'telegram'))
+  assert.equal(rows.find((r) => r.id === mail.id).last_body, 'from a mailbox')
 
   // Another workspace sees none of it.
   assert.deepEqual((await convo.inbox(other)).rows, [])
@@ -155,7 +156,7 @@ test('the inbox lists every channel, newest first', async () => {
 test('the inbox can be narrowed to one bot, counts and all', async () => {
   /*
    * What the Messages button on a bot card opens. Filtered on the stamp the conversation
-   * carries rather than by re-running the routing rules — a widget reassigned last week must
+   * carries rather than by re-running the routing rules — a number reassigned last week must
    * not rewrite who answered the threads from before it moved.
    */
   const { run } = await import('../src/server/db.ts')
@@ -207,7 +208,7 @@ test.after(() => {
 
 test('handing back answers the message that was left outstanding', async () => {
   const bot = (await bots.list(ws))[0] ?? (await bots.create(ws, { name: 'Arlo', mode: 'live' }))
-  await bots.save(ws, bot.id, { connections: [{ channel: 'web', connection_ref: 'w1' }], strict_kb: false })
+  await bots.save(ws, bot.id, { connections: [{ channel: 'telegram', connection_ref: 'w1' }], strict_kb: false })
   stubModel()
 
   const conversation = await threadWith('how long is the warranty?')
@@ -240,7 +241,7 @@ test('with nothing outstanding, handing back only waits for the next message', a
 test('handing back is refused when no chatbot answers that connection', async () => {
   const conversation = await threadWith('hello?')
   await convo.setStatus(ws, conversation.id, 'human', 'kit@example.com')
-  // A different widget, which no bot is assigned to.
+  // A different connection, which no bot is assigned to.
   await run(`UPDATE conversations SET channel_ref = ? WHERE workspace_id = ? AND id = ?`, 'w2:nobody', ws, conversation.id)
 
   await assert.rejects(() => agent.handBack(ws, conversation.id), /Assign one on Chatbots/)
@@ -260,7 +261,7 @@ test('handing back a sleeping bot asks first, then wakes it and takes the thread
    * One question, then both halves of the job.
    */
   const bot = (await bots.list(ws))[0] ?? (await bots.create(ws, { name: 'Arlo', mode: 'live' }))
-  await bots.save(ws, bot.id, { connections: [{ channel: 'web', connection_ref: 'w1' }], mode: 'learning' })
+  await bots.save(ws, bot.id, { connections: [{ channel: 'telegram', connection_ref: 'w1' }], mode: 'learning' })
   stubModel()
 
   const conversation = await threadWith('are you open on Sunday?')
@@ -349,8 +350,8 @@ test('a long thread shows its newest messages, not its oldest', async () => {
    * message after the two hundredth was invisible, and would have stayed invisible for the
    * life of the thread.
    */
-  const person = await customers.identify(ws, { channel: 'web', externalId: 'long-1' })
-  const c = await convo.open(ws, person.id, 'web', 'w1:long-1')
+  const person = await customers.identify(ws, { channel: 'telegram', externalId: 'long-1' })
+  const c = await convo.open(ws, person.id, 'telegram', 'w1:long-1')
 
   const start = Date.parse('2026-01-01T00:00:00Z')
   for (let i = 0; i < 205; i++)
@@ -384,7 +385,7 @@ test('answering just this conversation leaves the bot watching everywhere else',
    * holds. One thread is the thing they actually wanted.
    */
   const bot = (await bots.list(ws))[0] ?? (await bots.create(ws, { name: 'Arlo', mode: 'live' }))
-  await bots.save(ws, bot.id, { connections: [{ channel: 'web', connection_ref: 'w1' }], mode: 'learning' })
+  await bots.save(ws, bot.id, { connections: [{ channel: 'telegram', connection_ref: 'w1' }], mode: 'learning' })
   stubModel()
 
   const watched = await threadWith('are you open on Sunday?')
@@ -398,7 +399,7 @@ test('answering just this conversation leaves the bot watching everywhere else',
 
   // The next message on this thread is answered too, not handed back to a person.
   const again = await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: watched.channel_ref,
     from: watched.channel_ref.split(':')[1],
     text: 'and on Monday?',
@@ -408,7 +409,7 @@ test('answering just this conversation leaves the bot watching everywhere else',
   // Every other conversation is untouched by it.
   const other = await threadWith('do you deliver?')
   const elsewhere = await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: other.channel_ref,
     from: other.channel_ref.split(':')[1],
     text: 'do you deliver?',
@@ -424,7 +425,7 @@ test('a person taking the thread over turns it off behind them', async () => {
    * nobody remembered choosing. Claiming a conversation clears the switch with it.
    */
   const bot = (await bots.list(ws))[0] ?? (await bots.create(ws, { name: 'Arlo', mode: 'live' }))
-  await bots.save(ws, bot.id, { connections: [{ channel: 'web', connection_ref: 'w1' }], mode: 'learning' })
+  await bots.save(ws, bot.id, { connections: [{ channel: 'telegram', connection_ref: 'w1' }], mode: 'learning' })
   stubModel()
 
   const conversation = await threadWith('are you open on Sunday?')
@@ -443,7 +444,7 @@ test('a person taking the thread over turns it off behind them', async () => {
    */
   await convo.setStatus(ws, conversation.id, 'human', null)
   const r = await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: conversation.channel_ref,
     from: conversation.channel_ref.split(':')[1],
     text: 'hello?',
@@ -456,13 +457,13 @@ test('a paused bot is never answered out of, however the thread is set', async (
   // Paused means stop. A switch on one conversation must not make that promise negotiable --
   // and routing declines a paused bot anyway, which is the belt this is the braces for.
   const bot = (await bots.list(ws))[0] ?? (await bots.create(ws, { name: 'Arlo', mode: 'live' }))
-  await bots.save(ws, bot.id, { connections: [{ channel: 'web', connection_ref: 'w1' }], mode: 'paused' })
+  await bots.save(ws, bot.id, { connections: [{ channel: 'telegram', connection_ref: 'w1' }], mode: 'paused' })
   stubModel()
 
   const conversation = await threadWith('are you open on Sunday?')
   await convo.setAnswersLive(ws, conversation.id, true)
   const r = await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: conversation.channel_ref,
     from: conversation.channel_ref.split(':')[1],
     text: 'anyone there?',

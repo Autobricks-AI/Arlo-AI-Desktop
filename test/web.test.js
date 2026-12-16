@@ -98,3 +98,59 @@ test('removing a widget takes its chats and leaves the other widget alone', asyn
   // The person is not the widget they happened to write in on.
   assert.ok(await customers.get(ws, who.id))
 })
+
+test('a visitor is answered through the public endpoint, and only so often', async () => {
+  const { Route } = await import('../src/routes/api.chat.ts')
+  const { GET, POST } = Route.options.server.handlers
+  const [site] = await web.list(ws)
+  const at = (key, more = '') => `http://arlo.test/api/chat?key=${key}${more}`
+  const ask = (key, visitor, ip = '203.0.113.1') =>
+    POST({ request: new Request(at(key), { method: 'POST', headers: { 'x-forwarded-for': ip }, body: JSON.stringify({ visitor, text: 'Are you open?' }) }) })
+  const visitor = 'p'.repeat(24)
+
+  assert.equal((await ask(site.key, visitor)).status, 200)
+  assert.equal((await ask('not-a-key', visitor)).status, 404)
+  assert.equal((await ask(site.key, 'short')).status, 400)
+
+  // What a person answers from the inbox is what the visitor's next poll brings back.
+  const { replyAsPerson } = await import('../src/server/channels/index.ts')
+  const thread = await convo.find(ws, 'web', `${site.id}:${visitor}`)
+  await replyAsPerson(ws, thread.id, 'We are, until six', 'kit')
+  const heard = await (await GET({ request: new Request(at(site.key, `&visitor=${visitor}`)) })).json()
+  assert.deepEqual(heard.messages.map((m) => [m.direction, m.body]), [['in', 'Are you open?'], ['out', 'We are, until six']])
+
+  // A new visitor name on every request must not be a way around the limit.
+  let last
+  for (let i = 0; i < 61; i++) last = await ask(site.key, `flood-${String(i).padStart(18, '0')}`, '203.0.113.9')
+  assert.equal(last.status, 429)
+})
+
+test('an install that had website chat taken away gets it back with its chats', async () => {
+  // The first version of 087 dropped the table, and the migration after it has to undo that.
+  const { one, run } = await import('../src/server/db.ts')
+  const { readFileSync } = await import('node:fs')
+  const { tidy } = await import('../src/server/channels/index.ts')
+  const person = await customers.identify(ws, { channel: 'web', externalId: 'old-visitor' })
+  const old = await convo.open(ws, person.id, 'web', 'oldsite:old-visitor')
+  await convo.record(ws, old.id, { direction: 'in', body: 'do you open on Sundays?' })
+  const bare = (await auth.provisionUser('web-bare@example.com')).workspaceId
+  await run('DROP TABLE web_widgets')
+
+  const back = readFileSync('migrations/089_web_chat_back.sql', 'utf8')
+  await run(back)
+  const site = (await web.list(ws)).find((w) => w.id === 'oldsite')
+  assert.ok(site.key.length >= 16)
+  assert.equal((await web.forKey(site.key)).workspace_id, ws)
+  assert.deepEqual((await web.list(bare)).map((w) => w.label), ['Website'], 'a workspace with no chats still gets its first one')
+  const policies = await one(`SELECT count(*)::int AS n FROM pg_policies WHERE schemaname = current_schema() AND tablename = 'web_widgets'`)
+  assert.equal(policies.n, 2)
+
+  // Refresh deletes threads whose widget is gone. This one's is not.
+  await tidy(ws)
+  assert.equal((await convo.messages(ws, old.id)).length, 1)
+
+  // Where nothing was ever taken away, nothing changes.
+  const before = await web.list(ws)
+  await run(back)
+  assert.deepEqual(await web.list(ws), before)
+})

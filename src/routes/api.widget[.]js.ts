@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { chosenBase } from '../server/address.ts'
 
 /**
  * The embeddable widget, served as one script.
@@ -168,7 +169,7 @@ export const Route = createFileRoute('/api/widget.js')({
  * sends exactly that when configured as `proxy_set_header X-Forwarded-Proto $http_x_...`
  * and the inbound request had no such header. auth.ts:408 already gets this right.
  */
-        const origin = process.env.PUBLIC_URL || `${forwarded || url.protocol.slice(0, -1)}://${url.host}`
+        const origin = chosenBase() || `${forwarded || url.protocol.slice(0, -1)}://${url.host}`
 
         return new Response(script(origin.replace(/\/+$/, '')), {
           headers: {

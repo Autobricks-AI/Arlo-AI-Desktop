@@ -12,7 +12,7 @@
  * could delete those would be one careless paste away from a bot that takes its
  * instructions from a page it crawled.
  */
-import { all, insert, one, run, tx } from './db.ts'
+import { afterCommit, all, insert, one, run, tx } from './db.ts'
 import * as bases from './bases.ts'
 import * as conversations from './conversations.ts'
 import type { Example } from './lessons.ts'
@@ -31,6 +31,8 @@ export type Bot = {
   model: string | null
   confidence_floor: number
   strict_kb: boolean
+  /** How old a message may be, in minutes, and still get a reply. Older goes to a person. */
+  answer_within: number
   escalate: string
   forbidden: string
   tools: ToolId[]
@@ -43,7 +45,7 @@ export type Bot = {
   updated_at: string
 }
 
-/** One connection a bot answers on: a widget, a Telegram bot, a number, a mailbox. */
+/** One connection a bot answers on: a Telegram bot, a number, a mailbox. */
 export type Assignment = { channel: ChannelId; connection_ref: string }
 
 // ---------------------------------------------------------------- reading
@@ -104,7 +106,7 @@ export const assignments = (workspaceId: number, botId: number) =>
     botId,
   )
 
-/** Every connection already spoken for, and by whom. What stops two bots on one widget. */
+/** Every connection already spoken for, and by whom. What stops two bots on one connection. */
 export const taken = (workspaceId: number) =>
   all<Assignment & { bot_id: number; bot_name: string }>(
     `SELECT c.channel, c.connection_ref, c.bot_id, b.name AS bot_name
@@ -149,7 +151,7 @@ export async function routeTo(workspaceId: number, channel: string, connectionRe
 /**
  * The connection half of a channel reference.
  *
- * Every channel writes `<connection>:<thread>` — the widget id, the Telegram bot id, the
+ * Every channel writes `<connection>:<thread>` — the Telegram bot id, the
  * WhatsApp account, the mailbox. One definition here rather than a `split(':')` at each
  * call site, because the day one channel changes shape this is where it is fixed.
  */
@@ -167,6 +169,7 @@ export type Patch = {
   model?: string | null
   confidence_floor?: number
   strict_kb?: boolean
+  answer_within?: number
   escalate?: string
   forbidden?: string
   tools?: string[]
@@ -187,6 +190,9 @@ const clamp01 = (n: unknown) => {
   if (!Number.isFinite(v)) return 0.45
   return Math.min(1, Math.max(0, Math.round(v * 100) / 100))
 }
+
+/** Five minutes, which no message arriving now is older than, up to a week. */
+const clampWithin = (n: unknown) => Math.min(10_080, Math.max(5, Math.round(Number(n)) || 180))
 
 const text = (v: string | undefined, fallback: string, max: number) => (v ?? fallback).slice(0, max)
 
@@ -245,23 +251,26 @@ export async function save(workspaceId: number, botId: number, patch: Patch): Pr
    *
    * A dynamic import, not a top-level one: agent.ts already imports this module to route and
    * answer, and a bot the answering layer is built on cannot also import the answering layer.
-   * Unawaited on purpose — see handOverBacklog's own comment for why.
+   * Unawaited on purpose — see handOverBacklog's own comment for why. Once this is committed,
+   * because until then the hand-over would still read the bot as it was.
    */
   if (before.mode !== 'live' && bot.mode === 'live')
-    void import('./agent.ts')
-      .then((agent) => agent.handOverBacklog(workspaceId, botId))
-      /*
-       * Caught, because an unawaited promise that rejects is an unhandledRejection, and Node's
-       * default for that is to kill the process — so a backlog hand-over failing would take
-       * down the server that was only asked to change a bot's mode. It also lost the reason,
-       * which is how this surfaced: a pool ended underneath it at the end of a test run
-       * produced a failure naming neither this call nor the bot it was for.
-       *
-       * Logged and dropped is the right trade here and nowhere else in this file: the mode
-       * change has already committed, the hand-over is a convenience over doing it by hand,
-       * and refusing to save a bot because its backlog could not be caught up would be worse.
-       */
-      .catch((e) => console.error(`[bot] backlog hand-over failed for bot ${botId}:`, e instanceof Error ? e.message : e))
+    afterCommit(() =>
+      import('./agent.ts')
+        .then((agent) => agent.handOverBacklog(workspaceId, botId))
+        /*
+         * Caught, because an unawaited promise that rejects is an unhandledRejection, and Node's
+         * default for that is to kill the process — so a backlog hand-over failing would take
+         * down the server that was only asked to change a bot's mode. It also lost the reason,
+         * which is how this surfaced: a pool ended underneath it at the end of a test run
+         * produced a failure naming neither this call nor the bot it was for.
+         *
+         * Logged and dropped is the right trade here and nowhere else in this file: the mode
+         * change has already committed, the hand-over is a convenience over doing it by hand,
+         * and refusing to save a bot because its backlog could not be caught up would be worse.
+         */
+        .catch((e) => console.error(`[bot] backlog hand-over failed for bot ${botId}:`, e instanceof Error ? e.message : e)),
+    )
 
   await catchUp(workspaceId, patch)
 
@@ -302,7 +311,7 @@ async function apply(workspaceId: number, botId: number, patch: Patch): Promise<
   await run(
     `UPDATE bots SET
        name = ?, description = ?, persona = ?, base_prompt = ?, business_notes = ?, memory = ?, model = ?,
-       confidence_floor = ?, strict_kb = ?, escalate = ?, forbidden = ?,
+       confidence_floor = ?, strict_kb = ?, answer_within = ?, escalate = ?, forbidden = ?,
        tools = ?::jsonb, mode = ?, learns = ?,
        updated_at = now()
      WHERE workspace_id = ? AND id = ?`,
@@ -314,10 +323,12 @@ async function apply(workspaceId: number, botId: number, patch: Patch): Promise<
     text(patch.base_prompt, bot.base_prompt, 8000),
     text(patch.business_notes, bot.business_notes, 8000),
     text(patch.memory, bot.memory, 8000),
-    // Empty means "whatever the server is set to", which differs from a model named ''.
-    (patch.model ?? bot.model)?.trim().slice(0, 120) || null,
+    // Empty means "whatever the server is set to", which differs from a model named ''. Null is
+    // how the form says so, and only a patch that leaves the model out keeps the old one.
+    (patch.model === undefined ? bot.model : patch.model)?.trim().slice(0, 120) || null,
     clamp01(patch.confidence_floor ?? bot.confidence_floor),
     patch.strict_kb ?? bot.strict_kb,
+    clampWithin(patch.answer_within ?? bot.answer_within),
     text(patch.escalate, bot.escalate, 2000),
     text(patch.forbidden, bot.forbidden, 2000),
     // Only ids this build knows. A tool renamed or dropped must not linger as a grant.

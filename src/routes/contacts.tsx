@@ -125,8 +125,8 @@ function Contacts() {
       {empty ? (
         <div className="card">
           <p className="note" style={{ margin: 0 }}>
-            Nobody yet. The first person to use the web widget, message a bot or write to a connected
-            mailbox appears here.
+            Nobody yet. The first person to use the web widget, or to message a connected bot, number or
+            mailbox, appears here.
           </p>
         </div>
       ) : (

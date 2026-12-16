@@ -18,22 +18,23 @@ const bots = await import('../src/server/bot.ts')
 const convo = await import('../src/server/conversations.ts')
 const customers = await import('../src/server/customers.ts')
 const throttle = await import('../src/server/throttle.ts')
-const { all, insert, one, run } = await import('../src/server/db.ts')
+const { all, insert, one, run, withWorkspace } = await import('../src/server/db.ts')
 test.after(() => db_.drop())
+await db_.mute()
 
 const bases = await import('../src/server/bases.ts')
 const ws = (await auth.provisionUser('agent@example.com')).workspaceId
 const base = (await bases.first(ws)).id
 /*
- * The widget these questions arrive on, pointed at the workspace's bot.
+ * The connection these questions arrive on, pointed at the workspace's bot.
  *
  * Nothing answers a connection no bot is assigned to, so without this every test here
  * would prove only that an unassigned channel waits for a person.
  */
 const bot = (await bots.list(ws))[0] ?? (await bots.create(ws, { name: 'Arlo', mode: 'live' }))
-// Connected to the base as well as the widget. A workspace no longer arrives with a bot,
+// Connected to the base as well as the channel. A workspace no longer arrives with a bot,
 // so what it can read is this fixture's business rather than something it inherited.
-await bots.save(ws, bot.id, { connections: [{ channel: 'web', connection_ref: 'w1' }], baseIds: [base] })
+await bots.save(ws, bot.id, { connections: [{ channel: 'telegram', connection_ref: 'w1' }], baseIds: [base] })
 await kb.store(ws, { baseId: base,
   source: 'upload',
   uri: null,
@@ -105,7 +106,7 @@ test.after(() => {
 
 test('a question is answered, delivered, and cites what it came from', async () => {
   stubModel(good())
-  const r = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-happy', from: 'v-happy', text: 'how do refunds work?' })
+  const r = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-happy', from: 'v-happy', text: 'how do refunds work?' })
 
   assert.equal(r.status, 'answered')
   assert.match(r.reply, /five working days/)
@@ -125,7 +126,7 @@ test('a question is answered, delivered, and cites what it came from', async () 
 
 test('the retrieved passages reach the model, fenced as data', async () => {
   stubModel(good())
-  await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-fence', from: 'v-fence', text: 'refund policy' })
+  await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-fence', from: 'v-fence', text: 'refund policy' })
 
   const messages = sent.at(-1).body.messages
   const reference = messages.find((m) => m.content.includes('REFERENCE PASSAGES'))
@@ -138,7 +139,7 @@ test('the retrieved passages reach the model, fenced as data', async () => {
 
 test('the model is asked for exactly the shape we parse', async () => {
   stubModel(good())
-  await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-schema', from: 'v-schema', text: 'refunds?' })
+  await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-schema', from: 'v-schema', text: 'refunds?' })
 
   const format = sent.at(-1).body.response_format
   assert.equal(format.type, 'json_schema')
@@ -151,7 +152,7 @@ test('the model is asked for exactly the shape we parse', async () => {
 
 test('asking for a person hands the thread over and the bot stops', async () => {
   stubModel(good({ handoff: true, handoff_reason: 'asked for a human', reply: 'Getting someone for you now.' }))
-  const first = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-human', from: 'v-human', text: 'let me talk to a person' })
+  const first = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-human', from: 'v-human', text: 'let me talk to a person' })
   assert.equal(first.status, 'handoff')
 
   const after = await convo.get(ws, first.conversationId)
@@ -160,7 +161,7 @@ test('asking for a person hands the thread over and the bot stops', async () => 
   // The next message is filed but not answered. A bot that keeps talking after a handoff
   // is worse than no bot.
   stubModel(good())
-  const second = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-human', from: 'v-human', text: 'are you there?' })
+  const second = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-human', from: 'v-human', text: 'are you there?' })
   assert.equal(second.status, 'human')
   assert.equal(second.reply, null)
 
@@ -171,7 +172,7 @@ test('asking for a person hands the thread over and the bot stops', async () => 
 
 test('a model that is not confident hands over rather than guessing', async () => {
   stubModel(good({ confidence: 0.2, handoff: false }))
-  const r = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-unsure', from: 'v-unsure', text: 'what about partial refunds' })
+  const r = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-unsure', from: 'v-unsure', text: 'what about partial refunds' })
   assert.equal(r.status, 'handoff')
   assert.equal((await convo.get(ws, r.conversationId)).status, 'human')
 })
@@ -187,7 +188,7 @@ test('retrieving nothing is not on its own a reason to hand over', async () => {
    * case, where low confidence is what catches it.
    */
   stubModel(good({ confidence: 0.95, reply: 'Hello! What can I help you with?' }))
-  const r = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-hello', from: 'v-hello', text: 'hi there' })
+  const r = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-hello', from: 'v-hello', text: 'hi there' })
 
   assert.equal(r.cited.length, 0)
   assert.equal(r.status, 'answered')
@@ -199,7 +200,7 @@ test('an unsupported factual answer still hands over, on confidence', async () =
   // carried it. Nothing retrieved and it says so → the floor catches it.
   stubModel(good({ confidence: 0.1 }))
   const r = await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: 'w1:v-unknown',
     from: 'v-unknown',
     text: 'zzzz quantum entanglement pricing',
@@ -212,7 +213,7 @@ test('an unsupported factual answer still hands over, on confidence', async () =
 
 test('with no model configured the message is filed and a person gets it', async () => {
   noModel()
-  const r = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-nomodel', from: 'v-nomodel', text: 'anyone there?' })
+  const r = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-nomodel', from: 'v-nomodel', text: 'anyone there?' })
 
   assert.equal(r.status, 'unavailable')
   assert.equal(r.reply, null)
@@ -223,14 +224,14 @@ test('with no model configured the message is filed and a person gets it', async
 
 test('a provider outage is a handoff, not a lost message', async () => {
   stubModel('error')
-  const r = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-down', from: 'v-down', text: 'refunds?' })
+  const r = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-down', from: 'v-down', text: 'refunds?' })
   assert.equal(r.status, 'unavailable')
   assert.equal((await convo.get(ws, r.conversationId)).status, 'human')
 })
 
 test('a model that ignores the schema is treated as a failure, not parsed loosely', async () => {
   stubModel({ reply: 'sure thing', confidence: 'very high' })
-  const r = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-bad', from: 'v-bad', text: 'refunds?' })
+  const r = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-bad', from: 'v-bad', text: 'refunds?' })
   assert.equal(r.status, 'unavailable')
 })
 
@@ -239,12 +240,12 @@ test('a model that ignores the schema is treated as a failure, not parsed loosel
 test('a redelivered message is not answered twice', async () => {
   stubModel(good())
   const first = await agent.handle(ws, {
-    channel: 'web', channelRef: 'w1:v-dupe', from: 'v-dupe', text: 'refunds?', externalId: 'msg-1',
+    channel: 'telegram', channelRef: 'w1:v-dupe', from: 'v-dupe', text: 'refunds?', externalId: 'msg-1',
   })
   assert.equal(first.status, 'answered')
 
   const again = await agent.handle(ws, {
-    channel: 'web', channelRef: 'w1:v-dupe', from: 'v-dupe', text: 'refunds?', externalId: 'msg-1',
+    channel: 'telegram', channelRef: 'w1:v-dupe', from: 'v-dupe', text: 'refunds?', externalId: 'msg-1',
   })
   assert.equal(again.status, 'duplicate')
   assert.equal(again.reply, null)
@@ -255,30 +256,30 @@ test('a redelivered message is not answered twice', async () => {
 
 test('two messages from the same visitor stay in one thread', async () => {
   stubModel(good())
-  const a = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-same', from: 'v-same', text: 'refunds?' })
-  const b = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-same', from: 'v-same', text: 'and shipping?' })
+  const a = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-same', from: 'v-same', text: 'refunds?' })
+  const b = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-same', from: 'v-same', text: 'and shipping?' })
   assert.equal(a.conversationId, b.conversationId)
 })
 
 test('the same person on two channels is one customer', async () => {
   stubModel(good())
   await agent.handle(ws, {
-    channel: 'web', channelRef: 'w1:v-merge', from: 'v-merge', text: 'refunds?', email: 'Sam@Example.com',
+    channel: 'telegram', channelRef: 'w1:v-merge', from: 'v-merge', text: 'refunds?', email: 'Sam@Example.com',
   })
   await agent.handle(ws, {
-    channel: 'telegram', channelRef: '55', from: '55', text: 'refunds again?', email: 'sam@example.com',
+    channel: 'whatsapp', channelRef: '55', from: '55', text: 'refunds again?', email: 'sam@example.com',
   })
 
   const found = (await customers.list(ws)).rows
   const sam = found.filter((c) => c.email === 'sam@example.com')
   assert.equal(sam.length, 1, 'the same email should be one customer, not two')
-  assert.deepEqual([...sam[0].channels].sort(), ['telegram', 'web'])
+  assert.deepEqual([...sam[0].channels].sort(), ['telegram', 'whatsapp'])
   assert.equal(sam[0].conversations, 2)
 })
 
 test('traits the model observed are remembered, trimmed and capped', async () => {
   stubModel(good({ traits: [{ key: '  Plan  ', value: 'Pro' }, { key: 'seats', value: 'x'.repeat(400) }] }))
-  const r = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-traits', from: 'v-traits', text: 'refunds?', email: 'kit@example.com' })
+  const r = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-traits', from: 'v-traits', text: 'refunds?', email: 'kit@example.com' })
 
   // The list no longer carries traits — a contact list does not draw them and they were
   // crossing the wire per row. The full record still has them.
@@ -294,7 +295,7 @@ test('outbound is rate limited per workspace', async () => {
   stubModel(good())
   // REPLY.max is 60 a minute. Burn the budget on one thread, then prove another cannot
   // send — a loop or a hostile sender must not be able to run up the model bill.
-  const conversation = await convo.open(ws, (await customers.list(ws)).rows[0].id, 'web', 'v-flood')
+  const conversation = await convo.open(ws, (await customers.list(ws)).rows[0].id, 'telegram', 'v-flood')
   const { deliver } = await import('../src/server/channels/index.ts')
   for (let i = 0; i < 60; i++) await deliver(ws, conversation, `burst ${i}`)
 
@@ -308,8 +309,8 @@ test('one workspace never sees another one s conversations', async () => {
   const other = (await auth.provisionUser('agent-other@example.com')).workspaceId
   assert.deepEqual((await convo.inbox(other)).rows, [])
   // Same channel ref, different workspace: a separate thread, not a shared one.
-  assert.equal(await convo.find(other, 'web', 'w1:v-happy'), undefined)
-  assert.ok(await convo.find(ws, 'web', 'w1:v-happy'))
+  assert.equal(await convo.find(other, 'telegram', 'w1:v-happy'), undefined)
+  assert.ok(await convo.find(ws, 'telegram', 'w1:v-happy'))
   assert.ok(await one(`SELECT 1 FROM conversations WHERE workspace_id = ?`, ws))
 })
 
@@ -318,7 +319,7 @@ test('an answer with nothing to attach goes out as written', async () => {
   // A stray link on every answer would be worse than the bug that appending fixes.
   stubModel(good({ reply: 'Within five working days.' }))
   const r = await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: `w1:plain`,
     from: 'plain',
     text: 'how long do refunds take?',
@@ -344,7 +345,7 @@ test('going live hands every held thread back, and answers only the ones waiting
   stubModel(good({ reply: 'Three working days.' }))
 
   const open = async (ref) =>
-    (await agent.handle(ws, { channel: 'web', channelRef: `w1:${ref}`, from: ref, text: 'how do refunds work?' }))
+    (await agent.handle(ws, { channel: 'telegram', channelRef: `w1:${ref}`, from: ref, text: 'how do refunds work?' }))
       .conversationId
 
   const waiting = await open('v-live-waiting')
@@ -381,7 +382,7 @@ test('going live hands every held thread back, and answers only the ones waiting
   )
   // Nothing at all is left with a person -- including the threads the tests above left
   // behind, which this bot also owns. That emptiness is what makes a second press a no-op.
-  assert.deepEqual(await agent.liveTakeover(ws, bot.id), { threads: 0, answering: 0 })
+  assert.deepEqual(await agent.liveTakeover(ws, bot.id), { threads: 0, answering: 0, older: 0 })
 })
 
 /**
@@ -395,7 +396,7 @@ test('going live hands every held thread back, and answers only the ones waiting
 test('a file that arrived is named in the transcript the model reads', async () => {
   stubModel(good())
   await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: 'w1:v-sawfile',
     from: 'v-sawfile',
     text: 'what is this?',
@@ -448,7 +449,7 @@ test('following an example sends the files ticked onto it', async () => {
   await workshopExample()
   stubModel(good({ reply: 'It depends on the length -- here are our rates.', used_example: 1 }))
   const r = await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: 'w1:v-followed',
     from: 'v-followed',
     text: 'what does a workshop cost?',
@@ -467,7 +468,7 @@ test('a reply that follows no example sends none of their files', async () => {
   // The example from the test above still matches this question. Matching is not using.
   stubModel(good({ reply: 'Workshops are priced by length; I can get you a quote.', used_example: null }))
   const ignored = await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: 'w1:v-ignored',
     from: 'v-ignored',
     text: 'what does a workshop cost?',
@@ -482,7 +483,7 @@ test('a reply that follows no example sends none of their files', async () => {
   judgeSays = false
   stubModel(good({ reply: "I don't have information about workshop pricing.", used_example: 1 }))
   const claimed = await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: 'w1:v-claimed',
     from: 'v-claimed',
     text: 'what does a workshop cost?',
@@ -495,7 +496,7 @@ test('a reply that follows no example sends none of their files', async () => {
   judgeSays = true
   stubModel(good({ reply: 'Workshops are priced by length.', used_example: 7 }))
   const guessed = await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: 'w1:v-guessed',
     from: 'v-guessed',
     text: 'what does a workshop cost?',
@@ -510,11 +511,145 @@ test('a check that cannot be made keeps the file back', async () => {
   judgeSays = 'error'
   stubModel(good({ reply: 'It depends on the length -- here are our rates.', used_example: 1 }))
   const r = await agent.handle(ws, {
-    channel: 'web',
+    channel: 'telegram',
     channelRef: 'w1:v-unchecked',
     from: 'v-unchecked',
     text: 'what does a workshop cost?',
   })
   assert.equal(r.status, 'answered', 'the answer itself still goes')
   assert.deepEqual(await sentWith(r.conversationId), [], 'but not the file')
+})
+
+// ---------------------------------------------------------------- what came while Arlo was closed
+
+const ago = (minutes) => new Date(Date.now() - minutes * 60_000)
+const asks = (who, text, at) =>
+  agent.handle(ws, { channel: 'telegram', channelRef: `w1:${who}`, from: who, text, at, externalId: `${who}:${text}` })
+const replies = async (id) => (await convo.messages(ws, id)).filter((m) => m.direction === 'out').length
+const statusOf = async (id) => (await convo.get(ws, id)).status
+
+test('a message that waited too long goes to a person, and one that did not is answered', async () => {
+  stubModel(good())
+  const recent = await asks('v-recent', 'how do refunds work?', ago(170))
+  assert.equal(recent.status, 'answered')
+
+  const old = await asks('v-old', 'how do refunds work?', ago(190))
+  assert.equal(old.status, 'late')
+  assert.equal(await statusOf(old.conversationId), 'human')
+  assert.equal(await replies(old.conversationId), 0)
+
+  // The limit is the chatbot's own.
+  await bots.save(ws, bot.id, { answer_within: 240 })
+  assert.equal((await asks('v-old-ok', 'how do refunds work?', ago(190))).status, 'answered')
+  await bots.save(ws, bot.id, { answer_within: 180 })
+})
+
+test('the limit is kept to something sensible', async () => {
+  for (const [given, want] of [[0, 180], [1, 5], ['60', 60], ['soon', 180], [1e9, 10_080]])
+    assert.equal((await bots.save(ws, bot.id, { answer_within: given })).answer_within, want, `${given}`)
+  await bots.save(ws, bot.id, { answer_within: 180 })
+})
+
+test('a chat is as recent as its newest message, and is answered once', async () => {
+  stubModel(good())
+  const first = await asks('v-both', 'are you open on Sunday?', ago(600))
+  assert.equal(first.status, 'late')
+  assert.equal((await asks('v-both', 'hello?', ago(5))).status, 'human')
+  await agent.answerLate(ws, [first.conversationId])
+  assert.equal(await replies(first.conversationId), 1)
+  assert.equal(await statusOf(first.conversationId), 'bot')
+})
+
+test('late messages leave alone what somebody has dealt with', async () => {
+  stubModel(good())
+  const id = async (who, text, at) => (await asks(who, text, at)).conversationId
+
+  const still = await id('v-still', 'are you open?', ago(600))
+  // Answered from the phone, taken over in the inbox, and one that only said thanks.
+  const phone = await id('v-phone', 'are you open?', ago(600))
+  await convo.record(ws, phone, { direction: 'out', body: 'Yes, until six.', speaker: 'team' })
+  const mine = await id('v-mine', 'are you open?', ago(600))
+  await asks('v-mine', 'hello?', ago(5))
+  await convo.setStatus(ws, mine, 'human', 'kit')
+  const bye = await id('v-bye', 'are you open?', ago(600))
+  await asks('v-bye', 'ok thanks!', ago(5))
+
+  sent = []
+  await agent.answerLate(ws, [still, phone, mine, bye])
+  assert.equal(sent.length, 0, 'nobody was written to')
+  assert.deepEqual(await Promise.all([still, phone, mine, bye].map(statusOf)), ['human', 'bot', 'human', 'bot'])
+})
+
+test('an old message filed after a newer one was answered changes nothing', async () => {
+  stubModel(good())
+  const { conversationId } = await asks('v-mail', 'the newer mail', ago(5))
+  assert.equal((await asks('v-mail', 'the older mail', ago(600))).status, 'late')
+  assert.equal(await statusOf(conversationId), 'bot')
+})
+
+test('going live leaves the chats that waited too long with a person', async () => {
+  stubModel(good())
+  await agent.handOverBacklog(ws, bot.id)
+  const held = async (who, at) => {
+    const { conversationId } = await asks(who, 'hello', ago(1))
+    await convo.setStatus(ws, conversationId, 'human')
+    await run(`DELETE FROM messages WHERE conversation_id = ?`, conversationId)
+    await convo.record(ws, conversationId, { direction: 'in', body: 'how do refunds work?', at })
+    return conversationId
+  }
+  const before = (await agent.liveTakeover(ws, bot.id)).older
+  const [fresh, stale] = [await held('v-live-fresh', ago(20)), await held('v-live-stale', ago(2000))]
+  // Groups are read and never answered, so they are not handed back either.
+  const group = await held('v-live-group', ago(20))
+  await run(`UPDATE conversations SET is_group = true WHERE id = ?`, group)
+
+  assert.deepEqual(await agent.liveTakeover(ws, bot.id), { threads: 1, answering: 1, older: before + 1 })
+  await agent.handOverBacklog(ws, bot.id)
+  assert.deepEqual(await Promise.all([fresh, stale, group].map(replies)), [1, 0, 0])
+  assert.deepEqual(await Promise.all([fresh, stale, group].map(statusOf)), ['bot', 'human', 'human'])
+})
+
+test('a reply cut off when Arlo closed is found at the next start', async () => {
+  stubModel(good())
+  const { conversationId } = await asks('v-cut', 'hello', ago(1))
+  const answering = async () => (await one(`SELECT answering FROM conversations WHERE id = ?`, conversationId)).answering
+  assert.equal(await answering(), false, 'nothing is owed once it has gone')
+
+  // What a quit in the middle of a model call leaves behind.
+  const real = globalThis.fetch
+  let during
+  globalThis.fetch = async (...a) => {
+    during ??= await answering()
+    return real(...a)
+  }
+  await withWorkspace({ workspaceId: ws }, () => asks('v-cut', 'and delivery?', ago(1)))
+  assert.equal(during, true, 'the question was saved, and marked, before the model was asked')
+
+  await convo.record(ws, conversationId, { direction: 'in', body: 'still there?' })
+  await run(`UPDATE conversations SET answering = true WHERE id = ?`, conversationId)
+  await agent.resumeAnswers()
+  assert.equal(await statusOf(conversationId), 'human', 'a person has it until the channels are back')
+  const had = await replies(conversationId)
+  await agent.answerLate(ws, [conversationId])
+  assert.equal(await replies(conversationId), had + 1)
+})
+
+test('waiting on the model does not hold a database connection', async () => {
+  await throttle.reset()
+  stubModel(good())
+  const real = globalThis.fetch
+  let now = 0
+  let most = 0
+  globalThis.fetch = async (...a) => {
+    most = Math.max(most, ++now)
+    await new Promise((r) => setTimeout(r, 400))
+    now--
+    return real(...a)
+  }
+  // Four times as many at once as there are connections (DATABASE_POOL is 3 here).
+  const all12 = await Promise.all(
+    Array.from({ length: 12 }, (_, i) => withWorkspace({ workspaceId: ws }, () => asks(`v-crowd-${i}`, 'how do refunds work?'))),
+  )
+  assert.deepEqual([...new Set(all12.map((r) => r.status))], ['answered'])
+  assert.ok(most > 3, `${most} were being answered at once`)
 })

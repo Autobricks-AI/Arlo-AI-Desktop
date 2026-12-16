@@ -3,6 +3,7 @@ import { Link, createFileRoute, useRouter } from '@tanstack/react-router'
 import { createServerFn, useServerFn } from '@tanstack/react-start'
 import { requireSession } from '../server/auth'
 import * as convo from '../server/conversations'
+import { people } from '../server/channels/whatsapp'
 import * as customers from '../server/customers'
 import * as lessons from '../server/lessons'
 import { ChannelIcon } from '../components/ChannelIcon'
@@ -26,7 +27,9 @@ const load = createServerFn({ method: 'GET' })
       contact,
       points: await customers.points(s.workspaceId, data),
       identities: await customers.identitiesOf(s.workspaceId, data),
-      threads: await convo.byCustomer(s.workspaceId, data),
+      threads: (await convo.byCustomer(s.workspaceId, data)).map((t) =>
+        t.channel === 'whatsapp' && t.last_body ? { ...t, last_body: people(t.channel_ref).text(t.last_body) } : t,
+      ),
       history: await customers.history(s.workspaceId, data),
       dates: await customers.datesOf(s.workspaceId, data),
       /*

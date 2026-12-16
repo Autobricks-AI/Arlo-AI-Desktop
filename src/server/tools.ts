@@ -17,20 +17,12 @@ import * as z from 'zod'
 import { setStatus } from './conversations.ts'
 import { retrieve } from './retrieve.ts'
 import type { Scope } from './retrieve.ts'
+import { publicBase } from './address.ts'
 import { boundedFetch } from './net.ts'
 import * as resources from './resources.ts'
 import type { Sendable } from './resources.ts'
 import { TOOLS } from '../types.ts'
 import type { ToolId } from '../types.ts'
-
-/**
- * The address a customer will actually open.
- *
- * Read from PUBLIC_URL, never built from the request: a resource link is sent to somebody
- * on WhatsApp, and behind a proxy the host this process sees is a loopback port they could
- * never reach.
- */
-const publicBase = () => (process.env.PUBLIC_URL || 'http://127.0.0.1:9005').replace(/\/+$/, '')
 
 /** What a tool needs to know about the conversation it is being used in. */
 export type Context = {

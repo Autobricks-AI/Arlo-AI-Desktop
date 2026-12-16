@@ -10,7 +10,7 @@ import * as lessons from '../server/lessons'
 import * as resources from '../server/resources'
 import * as catalogue from '../server/catalogue'
 import { liveTakeover } from '../server/agent'
-import { SECTIONS, Section, Steps } from '../components/BotSections'
+import { SECTIONS, Section, Steps, within } from '../components/BotSections'
 import type { Draft, SectionId } from '../components/BotSections'
 import { BOT_MODES } from '../types'
 import type { BotMode } from '../types'
@@ -279,6 +279,7 @@ const saved0 = (data: Data): Draft => ({
   learns: data.bot.learns,
   confidence_floor: Number(data.bot.confidence_floor),
   strict_kb: data.bot.strict_kb,
+  answer_within: data.bot.answer_within,
   escalate: data.bot.escalate,
   forbidden: data.bot.forbidden,
   tools: data.bot.tools,
@@ -352,7 +353,7 @@ function DetailView({ data }: { data: Data }) {
    * Fetched rather than guessed, because the number of threads it will answer is the whole
    * reason somebody hesitates over this button.
    */
-  const [going, setGoing] = useState<{ threads: number; answering: number } | null>(null)
+  const [going, setGoing] = useState<{ threads: number; answering: number; older: number } | null>(null)
   /*
    * Something that went right, which the error line is the wrong colour for. Going live can
    * put messages in front of real customers, and that is not a thing to do silently.
@@ -588,7 +589,9 @@ function DetailView({ data }: { data: Data }) {
             <h3 style={{ marginTop: 0 }}>Set {data.bot.name} live?</h3>
             <p className="note">{MODE_MEANS.live}</p>
             {going.threads === 0 ? (
-              <p className="note">No conversation is with a person right now, so nothing changes in the inbox.</p>
+              !going.older && (
+                <p className="note">No conversation is with a person right now, so nothing changes in the inbox.</p>
+              )
             ) : (
               <>
                 <p className="note">
@@ -613,6 +616,15 @@ function DetailView({ data }: { data: Data }) {
                   </p>
                 )}
               </>
+            )}
+            {going.older > 0 && (
+              <p className="note">
+                <strong>
+                  {going.older} conversation{going.older === 1 ? '' : 's'}
+                </strong>{' '}
+                {going.older === 1 ? 'has' : 'have'} waited more than {within(data.bot.answer_within)} for an answer and{' '}
+                {going.older === 1 ? 'stays' : 'stay'} with you.
+              </p>
             )}
             <div className="row" style={{ marginTop: 16 }}>
               <button

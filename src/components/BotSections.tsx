@@ -26,6 +26,8 @@ export type Draft = {
   model: string
   confidence_floor: number
   strict_kb: boolean
+  /** Minutes. A message older than this goes to a person. */
+  answer_within: number
   escalate: string
   forbidden: string
   resourceIds: number[]
@@ -49,7 +51,7 @@ export type Connection = {
 }
 
 /**
- * What the workspace's linked provider offers.
+ * What the workspace's linked providers offer between them.
  *
  * Declared here rather than imported from llm.ts, which reaches the database and the secret
  * store — neither belongs in a bundle that ships to a browser. Kept in step by the loader
@@ -58,7 +60,7 @@ export type Connection = {
 type Catalogue = {
   provider: string
   fallback: string
-  models: { id: string; label: string; tier: string | null }[]
+  models: { id: string; label: string; tier: string | null; group: string }[]
   live: boolean
 }
 
@@ -312,6 +314,7 @@ export const emptyDraft = (starters?: Starters): Draft => ({
   // board somebody renamed or made a second one of would be a guess, not a default.
   confidence_floor: 0.45,
   strict_kb: true,
+  answer_within: 180,
   escalate: BOT_DEFAULTS.escalate,
   forbidden: BOT_DEFAULTS.forbidden,
   resourceIds: [],
@@ -326,6 +329,18 @@ export const emptyDraft = (starters?: Starters): Draft => ({
   calendarIds: starters?.calendars.filter((c) => c.is_default).map((c) => c.id) ?? [],
   connections: [],
 })
+
+const WITHIN: Record<number, string> = {
+  30: '30 minutes',
+  60: '1 hour',
+  180: '3 hours',
+  720: '12 hours',
+  1440: '1 day',
+  4320: '3 days',
+}
+
+/** How old a message may be and still get a reply, in words. */
+export const within = (minutes: number) => WITHIN[minutes] ?? `${minutes} minutes`
 
 const CHANNEL_LABEL: Record<ChannelId, string> = {
   web: 'Web chat',
@@ -441,7 +456,7 @@ export function Section({ section, draft, set, options }: Props) {
           {
             id: 'where',
             label: 'Where it answers',
-            hint: 'Widgets, numbers and mailboxes',
+            hint: 'Widgets, bots, numbers and mailboxes',
             body: <Channels draft={draft} set={set} options={options} />,
           },
           {
@@ -2442,9 +2457,10 @@ function Tools({ draft, set, options }: Fields) {
 
 function Behaviour({ draft, set, options }: Fields) {
   const offered = options.models.models
-  // Set to something this provider will not answer to. Worth saying out loud: the call still
-  // works, because it quietly falls back, so the only symptom is a bot not running on what
-  // the page says it runs on.
+  const groups = [...new Set(offered.map((m) => m.group))]
+  // Set to something no provider switched on here offers. Worth saying out loud: if its whole
+  // provider is off the call still works, because it quietly falls back, so the only symptom
+  // is a bot not running on what the page says it runs on.
   const stale = !!draft.model && !offered.some((m) => m.id === draft.model)
   return (
     <Split
@@ -2495,6 +2511,24 @@ function Behaviour({ draft, set, options }: Fields) {
       </div>
 
       <div className="field">
+        <label htmlFor="within">Reply to messages up to</label>
+        <select id="within" value={draft.answer_within} onChange={(e) => set('answer_within', Number(e.target.value))}>
+          {/* One set by a coding agent may be none of these, and has to stay selectable. */}
+          {[...new Set([...Object.keys(WITHIN).map(Number), draft.answer_within])]
+            .sort((a, b) => a - b)
+            .map((m) => (
+              <option key={m} value={m}>
+                {within(m)} old
+              </option>
+            ))}
+        </select>
+        <p className="note">
+          For messages that came while Arlo was closed or the computer was asleep. Chats where the last message is older
+          than this are left to you.
+        </p>
+      </div>
+
+      <div className="field">
         <label htmlFor="model">Model</label>
         {/*
           A select, never a blank box. An empty text input reads as "unset, and I should
@@ -2511,23 +2545,25 @@ function Behaviour({ draft, set, options }: Fields) {
             page and saving it cannot silently move a bot off the model it was running on —
             and after a provider change it is how you can still see what it was set to.
           */}
-          {(!draft.model || offered.some((m) => m.id === draft.model)
-            ? offered
-            : [{ id: draft.model, label: draft.model + ' — not offered by this provider', tier: null }, ...offered]
-          ).map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.label}
-              {m.tier ? ' · ' + m.tier : ''}
-            </option>
+          {stale && <option value={draft.model}>{draft.model} (not offered)</option>}
+          {groups.map((g) => (
+            <optgroup key={g} label={g}>
+              {offered
+                .filter((m) => m.group === g)
+                .map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                    {m.tier ? ' · ' + m.tier : ''}
+                  </option>
+                ))}
+            </optgroup>
           ))}
         </select>
         <p className="note">
           {!options.model
-            ? 'No model key on this workspace — every question goes to a person until one is set.'
-            : options.models.provider === 'autobricks'
-              ? 'Your own Autobricks key, so this is its live catalogue. Premium models need credit on that account.'
-              : 'The shared key. Default follows OPENROUTER_MODEL, so one change moves every bot that has not chosen for itself.'}
-          {stale && ' This bot is set to a model this provider does not offer, so it is running on the default instead.'}
+            ? 'No model provider is connected, so every question goes to a person until one is.'
+            : 'From every provider switched on in Settings. Default follows what is chosen there, so one change moves every bot that has not chosen for itself.'}
+          {stale && ' The model this bot is set to is not offered by any of them, so it may be answering on the default instead.'}
         </p>
       </div>
 

@@ -5,7 +5,7 @@
  * thread. That is what lets a reply be delivered back to the right place, and what stops
  * a second message from the same person opening a second thread.
  */
-import { all, insert, isUniqueViolation, one, run, tx } from './db.ts'
+import { all, insert, isUniqueViolation, one, run, savepoint, tx } from './db.ts'
 import { INBOX_PAGE } from '../types.ts'
 import type { Status } from '../types.ts'
 
@@ -37,6 +37,10 @@ export type Conversation = {
    * nothing. Off unless somebody turned it on, and it stays on until somebody turns it off.
    */
   answers_live: boolean
+  /** A WhatsApp group: many people on one thread, which the bot reads and never answers. */
+  is_group: boolean
+  /** What WhatsApp calls the group. Null until it has said. */
+  group_subject: string | null
 }
 
 export type Cite = { chunk_id: number; document_id: number; title: string; uri: string | null }
@@ -62,6 +66,9 @@ export type Message = {
   /** Email only: the RFC Message-ID, which is what a reply has to quote to thread. */
   reply_ref: string | null
   cited: Cite[] | null
+  /** Which of them wrote it, in a group. Null everywhere else, where the thread says. */
+  sender_jid: string | null
+  sender_name: string | null
   created_at: string
 }
 
@@ -84,13 +91,17 @@ export async function open(
   if (found) return found
 
   try {
-    const id = await insert(
-      `INSERT INTO conversations (workspace_id, customer_id, channel, channel_ref, subject) VALUES (?,?,?,?,?)`,
-      workspaceId,
-      customerId,
-      channel,
-      channelRef,
-      subject?.slice(0, 200) || null,
+    // In a savepoint: the losing insert aborts the transaction otherwise, and the find() below,
+    // and every later write of the message, fails with it.
+    const id = await savepoint(() =>
+      insert(
+        `INSERT INTO conversations (workspace_id, customer_id, channel, channel_ref, subject) VALUES (?,?,?,?,?)`,
+        workspaceId,
+        customerId,
+        channel,
+        channelRef,
+        subject?.slice(0, 200) || null,
+      ),
     )
     return (await get(workspaceId, id))!
   } catch (e) {
@@ -176,26 +187,34 @@ export async function record(
     at?: Date | string | null
     /** Who wrote it. Defaults from the direction: inbound is the customer, outbound the bot. */
     speaker?: Speaker
+    /** In a group: who, by the channel's id for them and the name that came with the message. */
+    senderJid?: string | null
+    senderName?: string | null
   },
 ): Promise<Message | null> {
   try {
     const at = msg.at ? new Date(msg.at) : null
     const sentAt = at && !Number.isNaN(at.getTime()) ? at.toISOString() : null
 
-    const id = await insert(
-      `INSERT INTO messages (workspace_id, conversation_id, direction, author, speaker, body, media_type, external_id, reply_ref, cited, created_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?, COALESCE(?::timestamptz, now()))`,
-      workspaceId,
-      conversationId,
-      msg.direction,
-      msg.author ?? null,
-      msg.speaker ?? (msg.direction === 'in' ? 'customer' : 'bot'),
-      msg.body,
-      msg.mediaType ?? null,
-      msg.externalId ?? null,
-      msg.replyRef ?? null,
-      msg.cited ? JSON.stringify(msg.cited) : null,
-      sentAt,
+    // In a savepoint, so refusing a redelivery does not abort the caller's transaction.
+    const id = await savepoint(() =>
+      insert(
+        `INSERT INTO messages (workspace_id, conversation_id, direction, author, speaker, body, media_type, external_id, reply_ref, cited, sender_jid, sender_name, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?, COALESCE(?::timestamptz, now()))`,
+        workspaceId,
+        conversationId,
+        msg.direction,
+        msg.author ?? null,
+        msg.speaker ?? (msg.direction === 'in' ? 'customer' : 'bot'),
+        msg.body,
+        msg.mediaType ?? null,
+        msg.externalId ?? null,
+        msg.replyRef ?? null,
+        msg.cited ? JSON.stringify(msg.cited) : null,
+        msg.senderJid ?? null,
+        msg.senderName ?? null,
+        sentAt,
+      ),
     )
     /*
      * GREATEST, so replaying an old message does not drag a live thread back down the inbox.
@@ -206,9 +225,12 @@ export async function record(
      */
     await run(
       `UPDATE conversations SET last_at = GREATEST(last_at, COALESCE(?::timestamptz, now())),
-              harvest_attempts = 0
+              harvest_attempts = 0,
+              -- Somebody has answered, so no reply is being waited for.
+              answering = answering AND ?
         WHERE workspace_id = ? AND id = ?`,
       sentAt,
+      msg.direction === 'in',
       workspaceId,
       conversationId,
     )
@@ -343,7 +365,11 @@ export async function setAnswersLive(workspaceId: number, id: number, on: boolea
 export type Threaded = Conversation & {
   customer_name: string | null
   customer_email: string | null
+  customer_phone: string | null
   last_body: string | null
+  /** Who said it, in a group. Null on our own side of any thread. */
+  last_sender_jid: string | null
+  last_sender_name: string | null
   unread: number
   /**
    * When the customer last wrote. Null when they never have.
@@ -428,7 +454,7 @@ export async function inbox(
   const channel = opts.channel ?? null
   /*
    * Which bot's threads. Filtered on the stamp the conversation carries rather than by
-   * re-running the routing rules: a widget reassigned to another bot last week must not
+   * re-running the routing rules: a number reassigned to another bot last week must not
    * rewrite who answered the conversations before it moved.
    */
   const botId = opts.botId ?? null
@@ -472,12 +498,16 @@ export async function inbox(
   const at = Math.min(Math.max(0, opts.page ?? 0), pages - 1)
 
   const rows = await all<Threaded>(
-    `SELECT v.*, c.name AS customer_name, c.email AS customer_email,
-            (SELECT m.body FROM messages m WHERE m.conversation_id = v.id
-              ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_body,
+    `SELECT v.*, c.name AS customer_name, c.email AS customer_email, c.phone AS customer_phone,
+            l.body AS last_body, l.sender_jid AS last_sender_jid, l.sender_name AS last_sender_name,
             (SELECT count(*)::int FROM messages m WHERE m.conversation_id = v.id) AS unread,
             ${LAST_IN} AS last_in_at
        FROM ${from}
+       LEFT JOIN LATERAL (
+         SELECT m.body, m.sender_name, CASE WHEN m.direction = 'in' THEN m.sender_jid END AS sender_jid
+           FROM messages m WHERE m.conversation_id = v.id
+          ORDER BY m.created_at DESC, m.id DESC LIMIT 1
+       ) l ON true
       WHERE ${where}
       ORDER BY v.last_at DESC, v.id DESC
       LIMIT ? OFFSET ?`,

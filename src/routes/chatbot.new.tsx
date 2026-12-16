@@ -5,7 +5,7 @@ import { requireSession } from '../server/auth'
 import * as bots from '../server/bot'
 import { options } from '../server/botform'
 import * as resources from '../server/resources'
-import { SECTIONS, Section, Steps, emptyDraft } from '../components/BotSections'
+import { SECTIONS, Section, Steps, emptyDraft, within } from '../components/BotSections'
 import type { Draft, SectionId } from '../components/BotSections'
 
 const load = createServerFn({ method: 'GET' }).handler(async () => {
@@ -268,6 +268,10 @@ function Review({
       <div>
         <dt>Hands off below</dt>
         <dd>{draft.confidence_floor.toFixed(2)} confidence</dd>
+      </div>
+      <div>
+        <dt>Replies to messages</dt>
+        <dd>up to {within(draft.answer_within)} old</dd>
       </div>
       <div>
         <dt>Knowledge base only</dt>

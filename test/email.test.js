@@ -75,8 +75,12 @@ test('automated mail is not a customer question', () => {
     assert.equal(gmail([...person, header]), null, `${header.name} should mark it automated`)
 
   // And the convention everybody uses, whatever the headers say.
-  for (const from of ['no-reply@accounts.google.com', 'noreply@stripe.com', 'do.not.reply@bank.com', 'MAILER-DAEMON@x.io'])
+  for (const from of ['no-reply@accounts.google.com', 'noreply@stripe.com', 'do.not.reply@bank.com', 'MAILER-DAEMON@x.io', 'drive-shares-noreply@google.com', 'orders.do_not_reply@shop.com'])
     assert.equal(gmail([{ name: 'From', value: from }, { name: 'Subject', value: 'Security alert' }]), null, from)
+
+  // A name that only happens to have the letters in it is somebody's.
+  for (const from of ['piano.reply@example.com', 'casino-replies@example.com'])
+    assert.ok(gmail([{ name: 'From', value: from }, { name: 'Subject', value: 'hi' }]), from)
 
   // Auto-Submitted: no is the explicit "a person wrote this".
   assert.ok(gmail([...person, { name: 'Auto-Submitted', value: 'no' }]))
@@ -615,4 +619,70 @@ test('a mailbox sweep pages, so a backlog is reachable at all', async () => {
   assert.match(src, /@odata\.nextLink/, 'Graph listing follows @odata.nextLink')
   assert.match(src, /out\.length < PER_SWEEP/, 'and stops once it has a sweep worth of unfiled messages')
   assert.match(src, /const MAX_PAGES = \d+/, 'with a bound, so an up-to-date mailbox still costs one page')
+})
+
+/**
+ * A whole sweep, with Gmail and the model both stubbed at `fetch`.
+ *
+ * One transaction used to cover all of it, so the message that failed took the filing of the
+ * others with it. Their replies had already gone out, and the next sweep sent them again.
+ */
+test('a message that fails does not get the others answered twice', async () => {
+  const { seal } = await import('../src/server/secrets.ts')
+  const bots = await import('../src/server/bot.ts')
+  Object.assign(process.env, { SECRET_KEY: 'test-secret-key', GOOGLE_CLIENT_ID: 'x', GOOGLE_CLIENT_SECRET: 'x', AUTOBRICKS_API_KEY: 'test-key' })
+  // The only mailbox, or the ones the tests above made would sweep the same mail.
+  await run(`DELETE FROM mailboxes`)
+  await run(
+    `INSERT INTO mailboxes (id, workspace_id, provider, address, refresh_enc, since) VALUES ('box', ?, 'gmail', 'shop@example.com', ?, now() - interval '9 days')`,
+    ws,
+    seal('refresh'),
+  )
+  await bots.create(ws, { name: 'Mail', mode: 'live', connections: [{ channel: 'email', connection_ref: 'box' }] })
+
+  const minutes = (n) => String(Date.now() - n * 60_000)
+  // Newest first, the way Gmail lists them.
+  const inbox = [
+    { id: 'm4', threadId: 't3', internalDate: minutes(3), from: 'cy@example.com', body: 'any news?' },
+    { id: 'm3', threadId: 't2', internalDate: minutes(4), from: 'bo@example.com', body: 'this one trips' },
+    { id: 'm2', threadId: 't1', internalDate: minutes(5), from: 'ada@example.com', body: 'do you ship abroad?' },
+    { id: 'm1', threadId: 't3', internalDate: minutes(900), from: 'cy@example.com', body: 'where is my order?' },
+  ]
+  const sentTo = []
+  const real = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    const json = (body) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } })
+    if (u.includes('/token')) return json({ access_token: 'a' })
+    if (u.endsWith('/messages/send')) {
+      const raw = Buffer.from(JSON.parse(init.body).raw, 'base64url').toString()
+      sentTo.push(/^To: (.*)$/m.exec(raw)[1].trim())
+      return json({ id: `s${sentTo.length}` })
+    }
+    if (u.includes('/messages?')) return json({ messages: inbox.map(({ id }) => ({ id })) })
+    const m = inbox.find((x) => u.includes(`/messages/${x.id}?`))
+    if (m)
+      return json({
+        ...m,
+        payload: { headers: [{ name: 'From', value: m.from }, { name: 'Subject', value: 'Hi' }], mimeType: 'text/plain', body: { data: b64(m.body) } },
+      })
+    return json({ choices: [{ message: { content: JSON.stringify({ reply: 'We do.', confidence: 0.9, handoff: false, handoff_reason: null, used_example: null, traits: [] }) } }] })
+  }
+  const quiet = console.error
+  console.error = () => {}
+  try {
+    await run(`CREATE FUNCTION trip() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.body = 'this one trips' THEN RAISE 'no'; END IF; RETURN NEW; END $$`)
+    await run(`CREATE TRIGGER trip BEFORE INSERT ON messages FOR EACH ROW EXECUTE FUNCTION trip()`)
+    await email.sweepAll()
+    // Cy wrote last night and again just now: one recent chat, so one reply.
+    assert.deepEqual(sentTo.sort(), ['ada@example.com', 'cy@example.com'])
+
+    await run(`DROP TRIGGER trip ON messages`)
+    await email.sweepAll()
+    assert.deepEqual(sentTo.sort(), ['ada@example.com', 'bo@example.com', 'cy@example.com'])
+  } finally {
+    console.error = quiet
+    globalThis.fetch = real
+    process.env.AUTOBRICKS_API_KEY = ''
+  }
 })

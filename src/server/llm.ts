@@ -1,19 +1,8 @@
 /**
  * The model call.
  *
- * Plain `fetch` over an OpenAI-shaped chat-completions endpoint — no SDK, no framework.
- *
- * ---------------------------------------------------------------- one provider
- *
- * Autobricks, and nothing else. Arlo Desktop is self-hosted, so there is no shared key to
- * bill centrally and no reason for this file to know two naming schemes: the operator brings
- * their own Autobricks key, it is saved per workspace, and every call in the app goes out on
- * it. Adding another provider is a deliberate fork — change `ENDPOINT` and `modelFor` here,
- * which is the whole of it.
- *
- * The key is read per call from `workspaces` rather than the environment, because Settings
- * can change it while the process is running and a cached one would keep spending against
- * an account somebody has just moved off.
+ * What the rest of the app asks for, whoever answers it. Which provider that is comes from
+ * providers.ts, and how to say it to them from dialects.ts. Nothing here knows either.
  *
  * With no key saved, every call returns null. Nothing here throws to signal "no model",
  * because having no model is a supported state: the agent declines to answer rather than
@@ -26,121 +15,15 @@
  */
 import type { ZodType } from 'zod'
 import * as z from 'zod'
-import { all, asSystem, one, run } from './db.ts'
-import { openOrNull } from './secrets.ts'
+import { all, asSystem, one, outside, run } from './db.ts'
+import { inJson, send } from './dialects.ts'
+import type { Ask, Reply } from './dialects.ts'
+import { resolve } from './providers.ts'
 
-const ENDPOINT = 'https://api.autobricksai.com/v1/chat/completions'
+export { catalogue } from './providers.ts'
 
-type Resolved = { endpoint: string; key: string; provider: string }
-
-/**
- * The key this workspace answers on, or null if none is saved.
- *
- * Reads `workspaces` directly rather than through the request's own tenant scope: a model
- * call can happen with no scope open at all — a slow call is deliberately made outside
- * `withWorkspace()` so it never holds a pooled connection open — so this has to work the
- * same regardless of what scope, if any, is active.
- */
-async function resolveProvider(workspaceId: number): Promise<Resolved | null> {
-  const ws = await asSystem(() =>
-    one<{ autobricks_key_enc: string | null }>(`SELECT autobricks_key_enc FROM workspaces WHERE id = ?`, workspaceId),
-  )
-  const key = openOrNull(ws?.autobricks_key_enc ?? null) || process.env.AUTOBRICKS_API_KEY || ''
-  return key ? { endpoint: ENDPOINT, key, provider: 'autobricks' } : null
-}
-
-/**
- * Which model to ask for.
- *
- * A bot may name one, and it is used as given — the catalogue it was picked from is this
- * provider's own, so there is no longer a way to choose a model the endpoint has never heard
- * of. Anything blank falls back to gpt-4.1-mini on the budget tier, so a brand-new account
- * that has bought no credit still answers.
- */
-const modelFor = (wanted?: string | null) =>
-  wanted?.trim() || process.env.AUTOBRICKS_MODEL || 'autobricksai/gpt-4.1-mini'
-
-export type ModelChoice = { id: string; label: string; tier: string | null }
-export type Catalogue = {
-  /** 'autobricks', or 'none' when no key is saved. */
-  provider: string
-  /** What a bot that chooses nothing actually runs on. */
-  fallback: string
-  models: ModelChoice[]
-  /** True when the list came from the provider, false when it is the built-in shortlist. */
-  live: boolean
-}
-
-/**
- * What to offer before the provider's own list has been read.
- *
- * Only a fallback: the live catalogue below is small enough to show whole, and is what
- * somebody actually picks from. This exists so the chatbot page still offers something when
- * the API is unreachable.
- */
-const SHORTLIST = ['autobricksai/gpt-4.1-mini', 'autobricksai/gpt-4.1', 'autobricksai/gpt-4o-mini']
-
-/*
- * Read once every few minutes, not once per form render.
- * 
- * The chatbot page rebuilds its options on every save and every tab, and none of them are
- * worth a round trip to another company's API.
- *
- * Stamped with the credential it was read for, not just the workspace. Pasting a new key is
- * the one moment somebody is definitely looking at this list, and a cache that ignored the
- * change would show them the old account's models for five minutes — which is the exact
- * thing they just changed the key to fix.
- */
-const CACHE = new Map<number, { at: number; for: string; v: Catalogue }>()
-const CACHE_MS = 5 * 60_000
-
-/**
- * Which models this workspace may actually pick, and what it falls back to.
- *
- * Read from the account rather than hard-coded, so what the chatbot page offers is what this
- * key can actually reach — a list that names a model the account cannot use is not merely
- * cosmetic, it is a bot that 400s on every call.
- */
-export async function catalogue(workspaceId: number): Promise<Catalogue> {
-  const provider = await resolveProvider(workspaceId)
-  if (!provider) return { provider: 'none', fallback: modelFor(), models: [], live: false }
-
-  const shortlist = (live: boolean): Catalogue => ({
-    provider: provider.provider,
-    fallback: modelFor(),
-    models: SHORTLIST.map((id) => ({ id, label: id, tier: null })),
-    live,
-  })
-
-  const stamp = provider.provider + ':' + provider.key
-  const hit = CACHE.get(workspaceId)
-  if (hit && hit.for === stamp && Date.now() - hit.at < CACHE_MS) return hit.v
-
-  try {
-    const res = await fetch(provider.endpoint.replace('/chat/completions', '/models'), {
-      headers: { Authorization: 'Bearer ' + provider.key },
-      signal: AbortSignal.timeout(10_000),
-    })
-    if (!res.ok) throw new Error(await reason(res))
-    const json = (await res.json()) as { data?: { id?: string; display_name?: string; tier?: string }[] }
-    const models = (json.data ?? [])
-      .filter((m): m is { id: string; display_name?: string; tier?: string } => !!m.id)
-      .map((m) => ({ id: m.id, label: m.display_name || m.id, tier: m.tier ?? null }))
-    // An empty list is a broken answer, not an account with no models. Keep the shortlist,
-    // or the page offers nothing to pick and every bot looks unconfigurable.
-    if (!models.length) return shortlist(false)
-
-    const v: Catalogue = { provider: provider.provider, fallback: modelFor(), models, live: true }
-    CACHE.set(workspaceId, { at: Date.now(), for: stamp, v })
-    return v
-  } catch (e) {
-    // Their API being down must not make the chatbot page unopenable.
-    console.error('[llm] could not read the model list:', e instanceof Error ? e.message : e)
-    return shortlist(false)
-  }
-}
-/** Is a model configured for this workspace right now — its own key, or the shared one. */
-export const available = async (workspaceId: number) => !!(await resolveProvider(workspaceId))
+/** Is there a provider linked and switched on for this workspace right now. */
+export const available = async (workspaceId: number) => !!(await resolve(workspaceId))
 
 /**
  * What a call was for, so the bill can be read rather than guessed at.
@@ -168,7 +51,7 @@ export type Spend = { purpose: string; conversationId?: number | null }
  * provider that reports neither leaves those columns null, and the page says the charge was
  * not recorded rather than showing a zero somebody would add up.
  */
-type Usage = {
+export type Usage = {
   prompt_tokens?: number
   completion_tokens?: number
   total_tokens?: number
@@ -192,7 +75,7 @@ async function recordUsage(
   await asSystem(() =>
     run(
       `INSERT INTO llm_usage (workspace_id, provider, prompt_tokens, completion_tokens, total_tokens, purpose, conversation_id, model, cost_usd, credits)
-       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+       VALUES (?,?,?,?,?,?, (SELECT id FROM conversations WHERE id = ?), ?,?,?)`,
       workspaceId,
       provider,
       usage.prompt_tokens ?? 0,
@@ -204,6 +87,9 @@ async function recordUsage(
        * the playground, which answers against a synthetic id of 0 -- would fail the insert, and
        * the catch below would swallow it. A call that costs tokens and records nothing is the
        * one outcome this function exists to prevent.
+       *
+       * Looked up rather than trusted, for the same reason: this runs outside the caller's
+       * transaction, where a thread that is not committed yet does not exist.
        */
       about?.conversationId || null,
       model ?? null,
@@ -223,7 +109,7 @@ export type ToolCall = { id: string; name: string; arguments: string }
 /**
  * One piece of a message that is not only words.
  *
- * The OpenAI-compatible shape every provider here speaks: a `content` array instead of a
+ * OpenAI's shape, which dialects.ts turns into anybody else's: a `content` array instead of a
  * string, with each part declaring what it is. Only the two kinds anything sends today —
  * there is no reason to model audio or video until something produces one.
  *
@@ -238,9 +124,7 @@ export type Message = {
   /**
    * Words, or words and pictures.
    *
-   * A plain string for all but one caller, which is why it stays the simple case: the array
-   * form goes out verbatim in the request body, so nothing between here and the provider had
-   * to learn about it.
+   * A plain string for all but one caller, which is why it stays the simple case.
    *
    * Whether the model can *read* a picture is the model's business and nothing here knows it.
    * A text-only model answers an image with a provider error, which the caller shows.
@@ -250,6 +134,13 @@ export type Message = {
   tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[]
   /** Set on a tool turn: which call this is the result of. */
   tool_call_id?: string
+  /**
+   * That same assistant turn as the model sent it, and which model that was.
+   *
+   * Several of them sign their reasoning and refuse a tool's result unless the turn that
+   * asked for it comes back untouched. Only ever handed to the model named in `by`.
+   */
+  raw?: { by: string; turn: unknown }
 }
 
 /**
@@ -274,122 +165,64 @@ function strictify(node: unknown): unknown {
   return out
 }
 
-type Json = {
-  choices?: {
-    message?: {
-      content?: string | null
-      tool_calls?: { id: string; function?: { name?: string; arguments?: string } }[]
-    }
-  }[]
-  usage?: Usage
-}
-
 /**
  * The one place that actually calls out. `chat`/`structured`/`withTools` all funnel through
  * here, so provider resolution and usage logging only ever happen in one place.
  */
 async function request(
   workspaceId: number,
-  body: Record<string, unknown>,
+  ask: Ask,
   timeoutMs: number,
   model: string | null | undefined,
   about: Spend,
-): Promise<Json | null> {
-  const provider = await resolveProvider(workspaceId)
-  if (!provider) return null
-
-  // Hoisted so the same value is both sent and recorded. Resolved, not requested: a bot that
-  // names nothing runs on the fallback, and the usage tables should say which model actually
-  // answered rather than which one was asked for.
-  const ran = modelFor(model)
-
-  const res = await fetch(provider.endpoint, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${provider.key}`,
-      'content-type': 'application/json',
-      // Optional attribution headers OpenRouter uses for its dashboard; harmless elsewhere.
-      ...(process.env.PUBLIC_URL ? { 'http-referer': process.env.PUBLIC_URL } : {}),
-      'x-title': 'Arlo AI',
-    },
-    // The workspace's own choice wins where the provider can honour it; see modelFor.
-    body: JSON.stringify({ model: ran, ...body }),
-    signal: AbortSignal.timeout(timeoutMs),
+): Promise<(Reply & { by: string }) | null> {
+  // An answer to a customer waits on this for up to a minute. The connection goes back first
+  // (what was filed so far is committed, which is the point), or ten such waits use them all up.
+  if (about.conversationId) await outside(async () => {})
+  const to = await resolve(workspaceId, model)
+  if (!to) return null
+  // A server of your own is often a laptop with no graphics card, where a good answer takes
+  // minutes. Nobody is billed for the wait, and giving up sends the customer to a person.
+  const ms = to.p.id === 'other' ? timeoutMs * 4 : timeoutMs
+  const reply = await send(to, ask, ms).catch((e) => {
+    if (!['TimeoutError', 'AbortError'].includes((e as Error)?.name)) throw e
+    throw new Error(`${to.p.name} took longer than ${ms / 1000} seconds to answer. Try again, or pick a faster model.`)
   })
-  if (!res.ok) throw new Error(`Model provider said ${res.status}: ${await reason(res)}`)
-
-  const json = (await res.json()) as Json
-  await recordUsage(workspaceId, provider.provider, json.usage, about, ran)
-  return json
-}
-
-/**
- * What went wrong, in words rather than as a wall of JSON.
- *
- * Two shapes to read, because they come from different layers: the completion path answers
- * with the OpenAI envelope `{error:{message}}`, while a rejected key answers from the auth
- * dependency in front of it as `{detail:"invalid_api_key"}`. Falling back to the raw body
- * covers anything else, truncated so a stack trace does not become the message.
- */
-async function reason(res: Response): Promise<string> {
-  const body = (await res.text()).slice(0, 600)
-  try {
-    const j = JSON.parse(body) as { error?: { message?: string }; detail?: string }
-    return j.error?.message ?? j.detail ?? body
-  } catch {
-    return body
-  }
-}
-
-async function call(
-  workspaceId: number,
-  body: Record<string, unknown>,
-  timeoutMs: number,
-  model: string | null | undefined,
-  about: Spend,
-): Promise<string | null> {
-  const json = await request(workspaceId, body, timeoutMs, model, about)
-  return json?.choices?.[0]?.message?.content ?? null
+  // Resolved, not requested: a bot that names nothing runs on the default, and the usage
+  // tables should say which model actually answered rather than which one was asked for.
+  await recordUsage(workspaceId, to.p.id, reply.usage, about, to.id)
+  return { ...reply, by: to.id }
 }
 
 /** Free-text completion. Null when no model is configured for this workspace. */
-export const chat = (
+export const chat = async (
   workspaceId: number,
   messages: Message[],
   { maxTokens = 1024, timeoutMs = 60_000, model = null as string | null, purpose = 'chat', conversationId = null as number | null } = {},
-) => call(workspaceId, { messages, max_tokens: maxTokens }, timeoutMs, model, { purpose, conversationId })
+) => (await request(workspaceId, { messages, maxTokens }, timeoutMs, model, { purpose, conversationId }))?.content ?? null
 
 /**
  * One turn that may ask for tools.
  *
- * Returns either the calls the model wants made, or the text it produced instead. Kept as
+ * Returns either the calls the model wants made, or the text it produced instead, and `raw`,
+ * which goes on the assistant turn that is pushed back. Kept as
  * a single turn rather than a loop with the running inside it: what a tool does, and how
  * many times it may be asked for, is the caller's decision, not this file's.
  */
 export async function withTools(
   workspaceId: number,
   messages: Message[],
-  tools: unknown[],
+  tools: NonNullable<Ask['tools']>,
   { maxTokens = 1024, timeoutMs = 60_000, model = null as string | null, purpose = 'tool_round', conversationId = null as number | null } = {},
-): Promise<{ calls: ToolCall[]; content: string | null } | null> {
-  const json = await request(workspaceId, { messages, tools, max_tokens: maxTokens }, timeoutMs, model, { purpose, conversationId })
-  if (!json) return null
-
-  const message = json.choices?.[0]?.message
-  return {
-    calls: (message?.tool_calls ?? []).map((c) => ({
-      id: c.id,
-      name: c.function?.name ?? '',
-      arguments: c.function?.arguments ?? '{}',
-    })),
-    content: message?.content ?? null,
-  }
+): Promise<{ calls: ToolCall[]; content: string | null; raw: Message['raw'] } | null> {
+  const r = await request(workspaceId, { messages, tools, maxTokens }, timeoutMs, model, { purpose, conversationId })
+  return r && { calls: r.calls, content: r.content, raw: { by: r.by, turn: r.turn } }
 }
 
 /**
  * A completion the model is required to shape like `schema`.
  *
- * The schema is enforced twice on purpose: `strict: true` makes the provider generate
+ * The schema is enforced twice on purpose: where a provider can be held to one, it generates
  * conforming JSON, and parsing it back through Zod is what makes that a *guarantee* here
  * rather than a promise made in another company's service. A provider that ignores the
  * schema, or a model that returns prose, fails at the parse and returns null rather than
@@ -417,36 +250,36 @@ export async function structured<T>(
   const json = z.toJSONSchema(schema, { io: 'output' }) as Record<string, unknown>
   delete json.$schema
 
-  const content = await call(
+  const reply = await request(
     workspaceId,
-    {
-      messages,
-      max_tokens: maxTokens,
-      ...(temperature === undefined ? {} : { temperature }),
-      response_format: { type: 'json_schema', json_schema: { name, strict: true, schema: strictify(json) } },
-    },
+    { messages, maxTokens, temperature, schema: { name, schema: strictify(json) as Record<string, unknown> } },
     timeoutMs,
     model,
     { purpose: purpose || name, conversationId },
   )
+  const content = reply?.content
   if (!content) return null
 
   /*
-   * Parsed inside the guard, not outside it. `safeParse` catches a shape that does not match,
-   * but `JSON.parse` throws before it is ever reached — and this function documents a null
-   * return for a bad response, so a provider answering with prose or a truncated body escaped
-   * as an exception into whichever caller happened to be asking. In the agent path that is a
-   * webhook handler, where a throw is a retry storm rather than an error message.
+   * Null for prose or a truncated body, like any other bad response, rather than an exception.
+   * In the agent path the caller is a webhook handler, where a throw is a retry storm rather
+   * than an error message.
    */
-  let body: unknown
-  try {
-    body = JSON.parse(content.trim())
-  } catch {
+  const body = inJson(content)
+  if (body === undefined) {
     console.error('[llm] response was not JSON:', content.trim().slice(0, 200))
     return null
   }
 
-  const parsed = schema.safeParse(body)
+  let parsed = schema.safeParse(body)
+  // Most providers are only told how long a list may be, not held to it. One item too many is
+  // no reason to throw the rest away, so a long list is cut to length and read again.
+  const long = (parsed.error?.issues ?? []).filter((i) => i.code === 'too_big' && i.origin === 'array')
+  for (const i of long) {
+    const list = i.path.reduce<unknown>((at, k) => (at as Record<PropertyKey, unknown>)?.[k], body)
+    if (Array.isArray(list)) list.length = Number((i as { maximum: number | bigint }).maximum)
+  }
+  if (long.length) parsed = schema.safeParse(body)
   if (!parsed.success) {
     console.error('[llm] response did not match the schema:', parsed.error.message.slice(0, 300))
     return null

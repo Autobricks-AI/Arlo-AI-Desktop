@@ -10,9 +10,8 @@
  *
  * As a link, on every channel. A file gets an address of ours and the bot sends that.
  *
- * The alternative — native attachments per channel — is four separate media pipelines
- * (Telegram sendDocument, Baileys media upload, a MIME part for mail, something for the
- * widget) for an outcome the customer can barely tell apart from a URL. A link works
+ * The alternative — native attachments per channel — is three separate media pipelines
+ * (Telegram sendDocument, Baileys media upload, a MIME part for mail) for an outcome the customer can barely tell apart from a URL. A link works
  * everywhere today, including the channels nobody has built yet.
  */
 import { createHash, randomBytes } from 'node:crypto'

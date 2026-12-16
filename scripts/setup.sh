@@ -141,4 +141,7 @@ It builds on the first run, so give it a minute. Watch that with:
 
 Then open http://127.0.0.1:9005 and sign in with  arlo / arlo
 Change that password in Settings straight away: it is published in the README.
+
+Claude Code, Codex or Cursor can do the rest of the setup for you. See
+"Set it up with a coding agent" in the README.
 DONE

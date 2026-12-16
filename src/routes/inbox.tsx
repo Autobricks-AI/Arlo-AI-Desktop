@@ -7,6 +7,7 @@ import { handBack } from '../server/agent'
 import { harvest, markRead } from '../server/lessons'
 import * as bots from '../server/bot'
 import { connections, replyAsPerson, tidy } from '../server/channels'
+import { people } from '../server/channels/whatsapp'
 import * as convo from '../server/conversations'
 import * as attachments from '../server/attachments'
 import * as customers from '../server/customers'
@@ -69,7 +70,16 @@ const load = createServerFn({ method: 'GET' })
     })
     return {
       me: s.email,
-      rows: page.rows,
+      rows: page.rows.map((row) => {
+        const wa = row.channel === 'whatsapp' ? people(row.channel_ref) : null
+        const said = wa && row.last_body ? wa.text(row.last_body) : row.last_body
+        const by = wa?.speaker(row.last_sender_jid, row.last_sender_name)
+        return {
+          ...row,
+          title: titled({ name: row.customer_name, email: row.customer_email, phone: row.customer_phone }, row.channel_ref, wa),
+          last_body: said && by ? `${by}: ${said}` : said,
+        }
+      }),
       total: page.total,
       // Named, so the filter reads as a bot rather than as a number in the address bar.
       filtered: data.bot ? ((await bots.get(s.workspaceId, data.bot))?.name ?? null) : null,
@@ -83,15 +93,30 @@ const load = createServerFn({ method: 'GET' })
     }
   })
 
+/**
+ * Whoever a thread is with, however little we know about them.
+ *
+ * What WhatsApp has said comes before the address, because its address is often a privacy id
+ * that is not a number anybody could ring.
+ */
+const titled = (
+  c: { name: string | null; email: string | null; phone: string | null } | undefined,
+  channelRef: string,
+  wa: ReturnType<typeof people> | null,
+) => c?.name || c?.email || wa?.chat || (c?.phone && `+${c.phone.replace(/^\+/, '')}`) || label(channelRef)
+
 /** One conversation with everything the person answering it needs beside it. */
 async function thread(workspaceId: number, id: number) {
   const conversation = await convo.get(workspaceId, id)
   if (!conversation) return null
   const customer = await customers.get(workspaceId, conversation.customer_id)
-  const messages = await convo.messages(workspaceId, id)
+  const messages = spoken(conversation, await convo.messages(workspaceId, id))
+  const wa = conversation.channel === 'whatsapp' ? people(conversation.channel_ref) : null
   return {
     conversation,
     customer,
+    title: titled(customer, conversation.channel_ref, wa),
+    address: wa?.phone ? `+${wa.phone}` : label(conversation.channel_ref),
     /*
      * When the customer last wrote, which is the clock WhatsApp's 24-hour window runs on.
      *
@@ -127,6 +152,13 @@ async function thread(workspaceId: number, id: number) {
   }
 }
 
+/** Names on what was said in a WhatsApp thread, and on whoever it mentions. */
+function spoken(conversation: convo.Conversation, messages: convo.Message[]) {
+  if (conversation.channel !== 'whatsapp') return messages
+  const wa = people(conversation.channel_ref)
+  return messages.map((m) => ({ ...m, body: wa.text(m.body), sender_name: wa.speaker(m.sender_jid, m.sender_name) }))
+}
+
 /**
  * The window before what is on screen.
  *
@@ -139,7 +171,9 @@ const older = createServerFn({ method: 'GET' })
   .validator((d: { id: number; at: string; before: number }) => d)
   .handler(async ({ data }) => {
     const s = await requireSession()
-    return { rows: await convo.before(s.workspaceId, data.id, { at: data.at, id: data.before }) }
+    const conversation = await convo.get(s.workspaceId, data.id)
+    if (!conversation) return { rows: [] }
+    return { rows: spoken(conversation, await convo.before(s.workspaceId, data.id, { at: data.at, id: data.before })) }
   })
 
 /**
@@ -233,7 +267,7 @@ const stopHere = createServerFn({ method: 'POST' })
   .handler(async ({ data }) => convo.setAnswersLive((await requireSession()).workspaceId, data, false))
 
 /**
- * Forget threads whose connection is gone — an unlinked number, a deleted widget.
+ * Forget threads whose connection is gone — an unlinked number, a removed bot.
  *
  * Run from the Refresh button rather than the loader: the loader is also what the poller
  * calls, and this deletes rows. See channels.tidy(), which is fail-closed per channel.
@@ -345,15 +379,23 @@ const when = (at: string) => {
 const arrivedOn = (on: Data['connections'][number] | undefined, channel: string) =>
   on ? `${CONNECTORS[on.connector as keyof typeof CONNECTORS]?.name ?? on.connector} · ${on.label}` : `${channel} · connection removed`
 
-/** Whoever this is with, however little we know about them. */
-const who = (row: { customer_name: string | null; customer_email: string | null; channel_ref: string }) =>
-  row.customer_name || row.customer_email || label(row.channel_ref)
-
 /** The channel's own address, minus the connection id in front of it. */
 const label = (channelRef: string) => {
-  const rest = channelRef.split(':').slice(1).join(':') || channelRef
-  return rest.endsWith('@s.whatsapp.net') ? `+${rest.split('@')[0]}` : rest.split('@')[0]
+  const [id, kind] = (channelRef.split(':').slice(1).join(':') || channelRef).split('@')
+  if (kind === 's.whatsapp.net') return `+${id}`
+  if (kind === 'g.us') return 'WhatsApp group'
+  if (kind === 'newsletter') return 'WhatsApp channel'
+  // A privacy id, whose digits are nobody's number: only enough of them to tell two apart.
+  if (kind === 'lid') return `WhatsApp contact …${id.slice(-4)}`
+  return id
 }
+
+/** What many people on one thread is called. */
+const shared = (channelRef: string) => (channelRef.endsWith('@newsletter') ? 'channel' : 'group')
+
+/** A group nobody here has taken on. Not waiting on anybody, since no chatbot answers in one. */
+const unclaimed = (c: { is_group: boolean; status: Status; assignee: string | null }) =>
+  c.is_group && c.status !== 'closed' && !c.assignee
 
 /**
  * The status filters, each carrying its own count.
@@ -611,7 +653,7 @@ function Inbox() {
                     >
                       <ChannelIcon source={whichConnection(row.channel, row.channel_ref)?.connector ?? row.channel} size={13} />
                     </span>
-                    {who(row)}
+                    {row.title}
                   </b>
                   <span className="note">{when(row.last_at)}</span>
                 </span>
@@ -619,7 +661,8 @@ function Inbox() {
                   {row.last_body?.slice(0, 90) ?? 'No messages yet'}
                 </span>
                 <span className="chline" style={{ marginTop: 6 }}>
-                  {row.status !== 'bot' && (
+                  {row.is_group && <span className="pill">{shared(row.channel_ref)}</span>}
+                  {row.status !== 'bot' && !unclaimed(row) && (
                     <span className={`pill ${row.status === 'human' ? 'warn' : ''}`}>
                       {row.status === 'human' ? `with ${row.assignee ?? 'a person'}` : 'closed'}
                     </span>
@@ -983,18 +1026,18 @@ function Thread({
                 address mid-thread, and the place to put it is one click away. */}
             {customer ? (
               <Link to="/contact/$id" params={{ id: String(customer.id) }}>
-                {customer.name || customer.email || label(conversation.channel_ref)}
+                {open.title}
               </Link>
             ) : (
-              label(conversation.channel_ref)
+              open.title
             )}
           </h3>
           {/* Where this arrived: the connector, then the exact account of it. Never just
               "email" — a workspace with a support address and a sales one cannot be
               answered from a line that does not say which one was written to. */}
           <p className="note" style={{ margin: 0 }}>
-            {arrivedOn(on, conversation.channel)} · from {label(conversation.channel_ref)}
-            {conversation.subject && ` · ${conversation.subject}`}
+            {arrivedOn(on, conversation.channel)} · {conversation.is_group ? shared(conversation.channel_ref) : `from ${open.address}`}
+            {!conversation.is_group && conversation.subject && ` · ${conversation.subject}`}
           </p>
           {/*
             How far this thread has been read for training.
@@ -1007,12 +1050,14 @@ function Thread({
           */}
           {bot && <p className="note" style={{ margin: 0 }}>{readMark(conversation.harvested_at, messages)}</p>}
         </div>
-<span
-          className={`pill ${conversation.status === 'human' || (conversation.status === 'bot' && !bot) ? 'warn' : conversation.status === 'bot' ? 'ok' : ''}`}
+        <span
+          className={`pill ${unclaimed(conversation) ? '' : conversation.status === 'human' || (conversation.status === 'bot' && !bot) ? 'warn' : conversation.status === 'bot' ? 'ok' : ''}`}
         >
-          {conversation.status === 'closed'
-            ? 'closed'
-            : conversation.status === 'human'
+          {unclaimed(conversation)
+            ? `${shared(conversation.channel_ref)}: no chatbot answers here`
+            : conversation.status === 'closed'
+              ? 'closed'
+              : conversation.status === 'human'
               ? `with ${conversation.assignee ?? 'a person'}`
               : !bot
                 ? 'no chatbot assigned'
@@ -1039,7 +1084,7 @@ function Thread({
               or the bot's — so they share a slot rather than living in different corners of
               the page.
             */}
-            {conversation.status !== 'bot' ? (
+            {conversation.is_group ? null : conversation.status !== 'bot' ? (
               <>
                 <span className="note">
                   {!bot
@@ -1173,6 +1218,7 @@ function Thread({
           <Fragment key={m.id}>
             {cut === m.id && <div className="watermark"><span>Read for training up to here</span></div>}
             <div className={`bubble ${m.direction}`}>
+              {conversation.is_group && m.direction === 'in' && <b className="speaker">{m.sender_name ?? 'Somebody in the group'}</b>}
               {m.body}
               <small>
                 {/*
@@ -1180,7 +1226,9 @@ function Thread({
                   install is 'arlo' — the account name — which is also BOT_AUTHOR, so every
                   message somebody typed by hand was signed with the bot's name.
                 */}
-                {m.direction === 'out' ? (m.speaker === 'bot' ? 'Arlo' : (m.author ?? 'you')) : 'them'} ·{' '}
+                {m.direction === 'out'
+                  ? `${m.speaker === 'bot' ? 'Arlo' : (m.author ?? 'you')} · `
+                  : !conversation.is_group && 'them · '}
                 {when(m.created_at)}
                 {m.direction === 'out' && !m.external_id && conversation.channel !== 'web' && ' · not delivered'}
               </small>
@@ -1378,7 +1426,7 @@ function Customer({
       {traits.length > 0 && (
         <div className="row" style={{ gap: 6, marginTop: 6 }}>
           {traits.map(([k, v]) => (
-            <span key={k} className="pill">
+            <span key={k} className="pill" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
               {k}: {v}
             </span>
           ))}

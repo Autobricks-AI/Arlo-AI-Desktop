@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Arlo Desktop</title>
+    <style>
+      /* On screen until the server answers. Static on purpose: one sentence that is true on
+         every launch needs no channel from the main process to update it. */
+      :root {
+        color-scheme: light dark;
+      }
+      body {
+        height: 100vh;
+        margin: 0;
+        display: grid;
+        place-content: center;
+        justify-items: center;
+        text-align: center;
+        background: light-dark(#fff, #171717);
+        color: light-dark(#171717, #fafafa);
+        font: 15px/1.6 system-ui, sans-serif;
+      }
+      img {
+        width: 72px;
+      }
+      h1 {
+        font-size: 22px;
+        margin: 14px 0 2px;
+      }
+      p {
+        margin: 0 0 18px;
+        opacity: 0.65;
+      }
+    </style>
+  </head>
+  <body>
+    <img src="icon.png" alt="" />
+    <h1>Starting Arlo</h1>
+    <p>The first time sets up its database, which can take a minute.</p>
+    <progress aria-label="Starting"></progress>
+  </body>
+</html>

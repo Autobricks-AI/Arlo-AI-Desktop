@@ -13,10 +13,10 @@
  * message body. Connecting a ten-year-old mailbox must not import a decade of it, and a
  * mailing list must not cost a model call per message.
  */
-import { all, asSystem, insert, one, run, withWorkspace } from '../db.ts'
+import { all, asSystem, detached, insert, one, outside, run, withWorkspace } from '../db.ts'
 import { openOrNull, seal } from '../secrets.ts'
 import { issue, redeem } from '../oauthstate.ts'
-import { handle as ask } from '../agent.ts'
+import { answerLate, handle as ask } from '../agent.ts'
 import { stripHtml } from '../scrape.ts'
 import type { Conversation } from '../conversations.ts'
 import { removeConnection } from '../conversations.ts'
@@ -369,8 +369,11 @@ export function isAutomated(from: string, header: (name: string) => string): boo
   // A null return path is a bounce, by definition.
   if (header('return-path').trim() === '<>') return true
 
-  // And the convention: an address that says not to reply to it.
-  const local = from.split('@')[0].toLowerCase().replace(/[._-]/g, '')
+  // And the convention: an address that says not to reply to it. Anywhere in the name, because
+  // `drive-shares-noreply@` says it too, but only as a word of its own: `piano.reply@` does not.
+  const name = from.split('@')[0].toLowerCase()
+  if (/(^|[^a-z])(no|do[^a-z]?not)[^a-z]?reply/.test(name)) return true
+  const local = name.replace(/[._-]/g, '')
   return ['noreply', 'donotreply', 'nreply', 'mailerdaemon', 'postmaster', 'bounce', 'bounces'].some((p) =>
     local.startsWith(p),
   )
@@ -613,24 +616,44 @@ async function sweepOne(mailbox: { id: string; workspace_id: number; provider: P
           return out
         })()
 
-  for (const message of incoming) {
+  /*
+   * Each message is its own transaction. They used to share the sweep's, so a failure on the
+   * fifteenth undid the fourteen before it, whose replies had already gone out, and the next
+   * sweep found them unfiled and answered every one again. The sweep hands its own connection
+   * back first, so it does not hold one while they each use another.
+   */
+  await outside(async () => {})
+  const late = new Set<number>()
+  // Listed newest first. Filed oldest first, so a thread reads and is answered in order.
+  for (const message of incoming.reverse()) {
     // Our own outgoing mail coming back through the inbox rule of a shared mailbox.
     if (message.from === mailbox.address.toLowerCase()) continue
-    await ask(mailbox.workspace_id, {
-      channel: 'email',
-      channelRef: `${mailbox.id}:${message.threadId}`,
-      from: message.from,
-      email: message.from,
-      name: message.name,
-      subject: message.subject,
-      text: message.text,
-      externalId: message.externalId,
-      replyRef: message.replyRef,
-      at: message.at,
-      attachments: message.attachments,
-    })
-    filed++
+    try {
+      const result = await detached(() =>
+        withWorkspace({ workspaceId: mailbox.workspace_id }, () =>
+          ask(mailbox.workspace_id, {
+            channel: 'email',
+            channelRef: `${mailbox.id}:${message.threadId}`,
+            from: message.from,
+            email: message.from,
+            name: message.name,
+            subject: message.subject,
+            text: message.text,
+            externalId: message.externalId,
+            replyRef: message.replyRef,
+            at: message.at,
+            attachments: message.attachments,
+          }),
+        ),
+      )
+      if (result.status === 'late') late.add(result.conversationId)
+      filed++
+    } catch (e) {
+      // The rest of the sweep carries on, and the next one tries this again unless it was filed.
+      console.error(`[email] ${mailbox.id}: could not file a message:`, e instanceof Error ? e.message : e)
+    }
   }
+  await answerLate(mailbox.workspace_id, late)
 
   await run(`UPDATE mailboxes SET last_sync = now(), last_error = NULL WHERE id = ?`, mailbox.id)
   return filed

@@ -1099,9 +1099,23 @@ button.calday:focus-visible { outline: 2px solid var(--moss); outline-offset: -2
 .seg button:hover { background: var(--sand); color: var(--ink); }
 .seg button.on { background: var(--ink); color: var(--white); }
 
+/* On or off at a glance, for a card whose whole question is that. Still a checkbox. */
+input.toggle {
+  appearance: none; flex: none; position: relative; width: 38px; height: 22px; padding: 0; margin: 0; cursor: pointer;
+  background: var(--edge); border: 0; border-radius: var(--r-full); transition: background .15s;
+}
+input.toggle::after {
+  content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
+  background: var(--white); border-radius: var(--r-full); transition: transform .15s;
+}
+input.toggle:checked { background: var(--moss); }
+input.toggle:checked::after { transform: translateX(16px); }
+input.toggle:disabled { opacity: .5; cursor: default; }
+
 /* A checkbox whose label is a sentence, not a word. */
 label.switch { display: flex; gap: 10px; align-items: flex-start; margin: 0; font-weight: 400; cursor: pointer; }
 label.switch input { width: auto; margin-top: 3px; }
+label.switch input.toggle { width: 38px; margin-top: 0; }
 label.switch strong { display: block; font-size: 14px; color: var(--ink); }
 label.switch .note { display: block; margin-top: 2px; max-width: 52ch; }
 
@@ -1227,6 +1241,7 @@ main:has(> .page > .fullheight) { overflow: hidden; }
 .bubble.in { align-self: flex-start; background: var(--sand); border: 1px solid var(--line); border-bottom-left-radius: 3px; }
 .bubble.out { align-self: flex-end; background: var(--ink); color: var(--white); border-bottom-right-radius: 3px; }
 .bubble small { display: block; opacity: 0.7; font-size: 11px; margin-top: 4px; }
+.bubble .speaker { display: block; font-size: 12px; color: var(--moss); margin-bottom: 2px; }
 /*
  * A file inside a bubble.
  *

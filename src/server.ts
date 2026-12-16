@@ -1,12 +1,26 @@
+import { setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net'
 import { createStartHandler, defaultStreamHandler } from '@tanstack/react-start/server'
+import { followAddress } from './server/address.ts'
 import { authenticate, secureCookies, usingDefaultPassword } from './server/auth.ts'
 import { assertOwnDatabase, migrate, withWorkspace } from './server/db.ts'
+import { resumeAnswers } from './server/agent.ts'
+import { serveAgents } from './server/mcp.ts'
 import { resume } from './server/channels/whatsapp.ts'
 import { startPolling } from './server/poller.ts'
 import { recover as recoverCrawls } from './server/sites.ts'
 import { recover as recoverUploads } from './server/uploads.ts'
 import { ownsSingletons, serveSingletons, tryOwnLiveSingletons } from './server/singleton.ts'
 import { resumePolling as resumeTelegram } from './server/channels/telegram.ts'
+
+/*
+ * How long one of a service's addresses may take to answer before the next is tried.
+ *
+ * Node allows 250 ms. Telegram's servers are in Europe, so from Asia connecting takes most of
+ * that on a good day and all of it when one packet is lost. The next address is then the IPv6
+ * one, which a computer with no IPv6 internet cannot reach, and the whole call is "fetch
+ * failed". Three seconds is room for a lost packet or two on a slow line.
+ */
+setDefaultAutoSelectFamilyAttemptTimeout(3_000)
 
 /*
  * Boot work that must happen once per *deployment*, not once per process.
@@ -44,6 +58,7 @@ if (ownsSingletons) {
   // run from more than one process: each migration is its own transaction and
   // schema_migrations' primary key makes a second attempt a no-op.
   await migrate()
+  await followAddress()
 
   // Neither a crawl nor a file being read can have survived the restart, so say so rather
   // than leaving a progress bar that will never move; anything still queued starts here.
@@ -53,6 +68,10 @@ if (ownsSingletons) {
   await recoverUploads()
 
   if (await tryOwnLiveSingletons()) {
+    // Replies cut off when Arlo was last closed. Before any channel is back, so a reply started
+    // just now is not taken for one of them.
+    await resumeAnswers()
+
     // An already-linked WhatsApp number reconnects at boot, so a customer's message arrives
     // without anybody having opened the UI first.
     resume()
@@ -81,7 +100,7 @@ if (ownsSingletons) {
     console.warn(
       '[auth] still using the default password (arlo/arlo) — anyone who can reach this port can sign in. Change it in Settings.',
     )
-}
+} else await followAddress()
 
 /** Re-exported for server/prod.mjs, which only ever sees the built bundle. */
 export { serveSingletons }
@@ -104,8 +123,8 @@ const handler = createStartHandler(defaultStreamHandler)
  *     Nothing legitimately frames this app. The embeddable widget (api.widget[.]js.ts)
  *     builds its UI directly into the customer's page with a shadow DOM and talks to
  *     /api/chat over fetch — it never puts an Arlo page in an iframe, so there is no
- *     case to carve out. This is what closes the clickjacking gap on the inbox and
- *     closes the second line of defence the resource-token route was missing.
+ *     case to carve out. This is what closes the clickjacking gap on the inbox, and the second line of defence the
+ *     resource-token route was missing.
  *
  *   connect-src 'self'
  *     Every fetch the app's own client code makes is same-origin — server functions
@@ -168,6 +187,10 @@ function withSecurityHeaders(response: Response, request: Request): Response {
  */
 export default {
   fetch: async (request: Request): Promise<Response> => {
+    // A coding agent, which signs in with its own token and opens its own scope per call.
+    const agents = await serveAgents(request)
+    if (agents) return withSecurityHeaders(agents, request)
+
     /*
      * Resolving the session may renew it. This is the only place holding both the request
      * and the response, so it is the only place that can — `authenticate` hands back a

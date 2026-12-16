@@ -181,10 +181,12 @@ export async function fetchPage(raw: string): Promise<Page & { links: string[]; 
   const { res, body } = await boundedFetch(url.href, {
     headers: { accept: 'text/html,application/xhtml+xml', 'user-agent': 'ArloAI/1.0 (+knowledge base crawler)' },
   })
-  if (!res.ok) throw new Error(`${url.href} answered ${res.status}`)
+  // The status goes with it: `crawl` has to know a page that is gone from one that is only down.
+  const because = (why: string) => Object.assign(new Error(`${url.href} ${why}`), { status: res.status })
+  if (!res.ok) throw because(`answered ${res.status}`)
 
   const type = res.headers.get('content-type') ?? ''
-  if (!/html|xml|text\/plain/i.test(type)) throw new Error(`${url.href} is ${type.split(';')[0] || 'not a page'}`)
+  if (!/html|xml|text\/plain/i.test(type)) throw because(`is ${type.split(';')[0] || 'not a page'}`)
 
   const text = /html|xml/i.test(type) ? stripHtml(body) : body.trim()
   return {
@@ -228,14 +230,22 @@ export async function crawl(
     onPage?: (p: Page) => Promise<void>
     onProgress?: (p: Progress) => Promise<void>
   } = {},
-): Promise<{ pages: Page[]; failed: { url: string; error: string }[]; truncated: boolean }> {
+): Promise<{
+  pages: Page[]
+  /** `gone`: the site said so, rather than the page not loading this time. */
+  failed: { url: string; error: string; gone?: boolean }[]
+  truncated: boolean
+  /** A page did not load for a reason that will pass, so what was not seen may still be there. */
+  unsure: boolean
+}> {
   const first = await assertReachable(start)
   const skip = await disallowed(first.origin)
 
   const queue = [first.href]
   const seen = new Set(queue)
   const pages: Page[] = []
-  const failed: { url: string; error: string }[] = []
+  const failed: { url: string; error: string; gone?: boolean }[] = []
+  let unsure = false
   let done = 0
 
   while (queue.length && done < maxPages) {
@@ -265,7 +275,10 @@ export async function crawl(
         queue.push(link)
       }
     } catch (e) {
-      failed.push({ url: next, error: e instanceof Error ? e.message : String(e) })
+      const status = (e as { status?: number })?.status
+      failed.push({ url: next, error: e instanceof Error ? e.message : String(e), gone: status === 404 || status === 410 })
+      // No answer at all, or a server having a bad moment.
+      if (!status || status >= 500 || status === 408 || status === 429) unsure = true
     }
     /*
      * Counted per page fetched, not per page filed. A page that 404s or turns out to be a
@@ -283,5 +296,5 @@ export async function crawl(
    * the site or merely beyond the limit — and therefore whether deleting them is tidying
    * up or throwing away a customer's knowledge base.
    */
-  return { pages, failed, truncated: done >= maxPages && queue.length > 0 }
+  return { pages, failed, truncated: done >= maxPages && queue.length > 0, unsure }
 }

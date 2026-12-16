@@ -12,7 +12,7 @@
  * exercised — and tested — with no API key at all, and what keeps a workspace answering
  * during a provider outage instead of going silent.
  */
-import { all } from './db.ts'
+import { all, outside } from './db.ts'
 import { configured, embed, toVector } from './embed.ts'
 
 export type Passage = {
@@ -121,7 +121,7 @@ const taughtFirst = (a: Passage, b: Passage) => Number(b.source === 'reply') - N
 /** Whichever of the two searches this deployment can do. */
 async function match(workspaceId: number, q: string, k: number, scope: Scope): Promise<Passage[]> {
   if (configured()) {
-    const [vector] = (await embed([q])) ?? []
+    const [vector] = (await outside(() => embed([q]))) ?? []
     if (vector) {
       const hits = await byVector(workspaceId, vector, k, scope)
       // Only fall through when there was nothing embedded to compare against — an empty

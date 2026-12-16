@@ -16,6 +16,9 @@
  * What decides whether anything is *said back* is the bot assigned to this connection on
  * the Chatbot page. With none assigned, the thread simply waits for a person.
  *
+ * Groups are read and never answered. Most of what is said in one is people talking to each
+ * other, and a bot replying to all of it is the fastest way to be thrown out.
+ *
  * Only one process may hold a socket. WhatsApp enforces it — link the same session twice
  * and it kills one with a conflict — so every call that reaches a socket goes through
  * singleton(), which runs it in the cluster primary wherever it was called from.
@@ -25,15 +28,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import QRCode from 'qrcode'
 import type { Conversation } from '../conversations.ts'
-import { asSystem, withWorkspace } from '../db.ts'
+import { all, asSystem, detached, run, withWorkspace } from '../db.ts'
 import { byToken } from '../resources.ts'
 import type { Sendable } from '../resources.ts'
-import { identify } from '../customers.ts'
+import { identify, rename } from '../customers.ts'
 import { adoptBot, datePlacedFromMessages, markImported, open as openThread, record, removeConnection } from '../conversations.ts'
 import { routeTo } from '../bot.ts'
 import { add as attachFile } from '../attachments.ts'
 import { live as holdsLiveLock, ownsSingletons, singleton } from '../singleton.ts'
-import { handle as ask } from '../agent.ts'
+import { answerLate, handle as ask, holdLate } from '../agent.ts'
 import { MAX_BYTES } from '../attachments.ts'
 import type { Incoming as File } from '../attachments.ts'
 
@@ -136,6 +139,9 @@ type Live = {
   attempts: number
   starting: Promise<void> | null
   retry: NodeJS.Timeout | null
+  /** Chats with a message that came while nothing was listening. See `arrived`. */
+  late: Set<number>
+  lateTimer: NodeJS.Timeout | null
 }
 
 /**
@@ -175,6 +181,8 @@ const runtime = (accountId: string): Live => {
         attempts: 0,
         starting: null,
         retry: null,
+        late: new Set(),
+        lateTimer: null,
       }),
     )
   return l
@@ -219,6 +227,175 @@ const now = () => new Date().toISOString()
 const quiet = { level: 'silent', child: () => quiet, trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {} } as any
 
 let wa: any = null
+
+// ---------------------------------------------------------------- who is who
+
+/**
+ * What WhatsApp has told us people and groups are called, by id.
+ *
+ * A message carries its sender's id and often nothing else, and that id is usually a privacy
+ * id (`…@lid`) whose digits are nobody's phone number. The names come separately and in their
+ * own time: the phone's address book once, as part of linking; a group's subject when asked
+ * for; what somebody calls themselves on their next message. So each is kept as it is heard,
+ * beside the session, where the page can read it from another process like `state.json`.
+ */
+type Known = {
+  /** The group's subject, or what this phone's address book calls them. */
+  name?: string
+  /** What they call themselves. */
+  push?: string
+  /** The same person's other id: their number for a privacy id, and the other way round. */
+  alt?: string
+}
+type Book = Record<string, Known>
+
+/** Anything WhatsApp says about somebody. Contacts, groups and participants all fit it. */
+export type Told = {
+  id?: string | null
+  lid?: string | null
+  phoneNumber?: string | null
+  name?: string | null
+  notify?: string | null
+  verifiedName?: string | null
+  subject?: string | null
+  participants?: Told[] | null
+}
+
+const books = new Map<string, { book: Book; at: number; save: NodeJS.Timeout | null }>()
+
+/** Re-read only when the file has changed, since a page asks once for every row it draws. */
+function heldBook(accountId: string) {
+  const at = fs.statSync(file(accountId, 'names.json'), { throwIfNoEntry: false })?.mtimeMs ?? 0
+  let held = books.get(accountId)
+  if (!held) books.set(accountId, (held = { book: {}, at: 0, save: null }))
+  // Not while a save is waiting: what is in memory is then newer than what is on disk.
+  if (at !== held.at && !held.save) {
+    const book = readJson<Book | null>(file(accountId, 'names.json'), null)
+    // Null is a file caught half-written. What was held stands until the next look.
+    if (book) Object.assign(held, { book, at })
+  }
+  return held
+}
+
+/** One id for one person: without the device they wrote from. */
+const bare = (jid: string | null | undefined) =>
+  jid?.includes('@') ? jid.replace(/:\d+@/, '@').replace(/@c\.us$/, '@s.whatsapp.net') : null
+
+function nameIn(book: Book, jid: string | null): string | null {
+  const known = book[bare(jid) ?? '']
+  const alt = book[known?.alt ?? '']
+  return known?.name ?? alt?.name ?? known?.push ?? alt?.push ?? null
+}
+
+const phoneIn = (book: Book, jid: string | null) => digits(bare(jid)) ?? digits(book[bare(jid) ?? '']?.alt)
+
+const isGroup = (jid: string) => jid.endsWith('@g.us') || jid.endsWith('@newsletter')
+
+/**
+ * Take in what WhatsApp says somebody is called, and put it on the threads already here.
+ *
+ * Exported so it can be tested with what WhatsApp sends, without a socket to send it.
+ */
+export async function learn(accountId: string, told: (Told | null | undefined)[]) {
+  const meta = readMeta(accountId)
+  if (!meta) return
+  const held = heldBook(accountId)
+  const heard = new Set<string>()
+  const put = (jid: string, what: { [K in keyof Known]: Known[K] | null }) => {
+    for (const [k, v] of Object.entries(what) as [keyof Known, string | null | undefined][]) {
+      const said = v?.trim()
+      if (!said || held.book[jid]?.[k] === said) continue
+      held.book[jid] = { ...held.book[jid], [k]: said }
+      heard.add(jid)
+    }
+  }
+  for (const t of told.flatMap((t) => (t ? [t, ...(t.participants ?? [])] : []))) {
+    const jid = bare(t.id)
+    if (!jid) continue
+    // These are only ever a person's. A group can arrive with the id of the account reading it,
+    // or under the name of whoever spoke, and neither is the group's.
+    const alt = isGroup(jid) ? null : [bare(t.lid), bare(t.phoneNumber)].find((x) => x && x !== jid)
+    const push = isGroup(jid) ? null : (t.notify ?? t.verifiedName)
+    put(jid, { name: t.subject ?? t.name, push, alt })
+    if (alt) put(alt, { alt: jid })
+  }
+  if (!heard.size) return
+
+  // Written a moment later, because linking a phone says several thousand of these at once.
+  held.save ??= setTimeout(() => {
+    held.save = null
+    // Unlinked in the meantime, and writing would bring its folder back.
+    if (!readMeta(accountId)) return
+    try {
+      const to = file(accountId, 'names.json')
+      writeJson(to, held.book)
+      held.at = fs.statSync(to).mtimeMs
+    } catch (e) {
+      console.error(`[whatsapp] could not save names for ${accountId}:`, say(e))
+    }
+  }, 500)
+  held.save.unref?.()
+
+  const jids = [...heard].flatMap((jid) => [jid, held.book[jid].alt ?? jid])
+  await withWorkspace({ workspaceId: meta.workspace_id }, async () => {
+    const rows = await all<{ id: number; customer_id: number; channel_ref: string; group_subject: string | null }>(
+      `SELECT id, customer_id, channel_ref, group_subject FROM conversations
+        WHERE workspace_id = ? AND channel = 'whatsapp' AND channel_ref = ANY(?::text[])`,
+      meta.workspace_id,
+      [...new Set(jids)].map((jid) => `${accountId}:${jid}`),
+    )
+    for (const row of rows) {
+      const jid = row.channel_ref.slice(accountId.length + 1)
+      const name = nameIn(held.book, jid)
+      if (!name || name === row.group_subject) continue
+      if (isGroup(jid)) await subject(meta.workspace_id, row.id, name)
+      await rename(meta.workspace_id, row.customer_id, name, row.group_subject)
+    }
+  })
+}
+
+/** From the socket's own events, which nobody awaits: a failure is said and goes no further. */
+const hear = (accountId: string, told: (Told | null | undefined)[]) =>
+  learn(accountId, told).catch((e) => console.error(`[whatsapp] could not take in names for ${accountId}:`, say(e)))
+
+const subject = (workspaceId: number, id: number, name: string | null) =>
+  run(
+    `UPDATE conversations SET is_group = true, group_subject = COALESCE(?::text, group_subject)
+      WHERE workspace_id = ? AND id = ?`,
+    name,
+    workspaceId,
+    id,
+  )
+
+/**
+ * The people in one thread, for a page to put names to.
+ *
+ * Looked up as the page is drawn rather than written into each message, because a name often
+ * arrives after the message that needed it, and then every line already there gets it too.
+ */
+export function people(channelRef: string) {
+  const [accountId, ...rest] = channelRef.split(':')
+  const { book } = heldBook(accountId)
+  const chat = rest.join(':')
+  const who = (jid: string | null) => {
+    const phone = phoneIn(book, jid)
+    return nameIn(book, jid) ?? (phone && `+${phone}`)
+  }
+  return {
+    /** Who the thread itself is with, as far as WhatsApp has said. */
+    chat: who(chat),
+    phone: phoneIn(book, chat),
+    /** Whoever sent a message in a group. `said` is the name that came with it, if one did. */
+    speaker: (jid: string | null, said: string | null) =>
+      nameIn(book, jid) ?? said ?? who(jid) ?? (jid && unnamed(jid)),
+    /** A mention is sent as `@` and the digits of an id. This is how the phone shows it. */
+    text: (body: string) =>
+      body.replace(/@(\d{5,20})\b/g, (as, id) => {
+        const name = who(`${id}@lid`) ?? nameIn(book, `${id}@s.whatsapp.net`)
+        return name ? `@${name}` : as
+      }),
+  }
+}
 
 // ---------------------------------------------------------------- reading
 
@@ -309,7 +486,9 @@ export function start(accountId: string): Promise<void> {
   // 'starting' before any awaiting happens: a dialog that polls must not read the
   // not-yet-opened socket as a link that failed.
   mark(accountId, { status: 'starting', error: null })
-  l.starting = open(accountId)
+  // Out of whatever asked for it: everything the socket hears later runs where it was opened,
+  // and a request's database connection is gone by then.
+  l.starting = detached(() => open(accountId))
     .catch((e) => mark(accountId, { status: 'off', error: say(e) }))
     .finally(() => {
       l.starting = null
@@ -320,12 +499,20 @@ export function start(accountId: string): Promise<void> {
 async function open(accountId: string) {
   wa ??= await import('@whiskeysockets/baileys')
   const { state: auth, saveCreds } = await wa.useMultiFileAuthState(dir(accountId))
+  /*
+   * WhatsApp refuses a client whose version has gone stale: a 405 before any code is shown, and
+   * the same for a number linked long ago. The one built into the library ages out within
+   * months, so the current one is read from WhatsApp each time, and the built-in one is only
+   * what it falls back to.
+   */
+  const { version } = await wa.fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) })
 
   const l = runtime(accountId)
   mark(accountId, { status: 'starting', error: null })
 
   const sock = wa.default({
     auth,
+    version,
     logger: quiet,
     // Shows on the phone as "Arlo AI (Mac OS)". The OS slot is a conventional value that
     // WhatsApp maps; it is not a claim about this server.
@@ -344,6 +531,8 @@ async function open(accountId: string) {
     syncFullHistory: true,
     // Leave notifications going to the owner's phone.
     markOnlineOnConnect: false,
+    // Our own replies are filed as they are sent. Hearing them back would file them twice.
+    emitOwnEvents: false,
   })
   l.sock = sock
   l.gen = GEN
@@ -369,6 +558,11 @@ async function open(accountId: string) {
       .catch((e) => console.error(`[whatsapp] could not save credentials for ${accountId}:`, e instanceof Error ? e.message : e))
   })
   sock.ev.on('connection.update', (u: any) => current() && void onConnection(accountId, u))
+  /* The address book, and what groups and people are called. See `learn`. */
+  for (const event of ['contacts.upsert', 'contacts.update', 'groups.upsert', 'groups.update'])
+    sock.ev.on(event, (told: Told[]) => current() && void hear(accountId, told))
+  sock.ev.on('lid-mapping.update', (x: any) => current() && void hear(accountId, [{ id: x.lid, phoneNumber: x.pn }]))
+
   /*
    * The backfill, in chunks, newest first.
    *
@@ -376,8 +570,10 @@ async function open(accountId: string) {
    * filed, and letting them overlap would have several imports interleaving inserts for the
    * same chat.
    */
-  sock.ev.on('messaging-history.set', async ({ messages, progress, syncType }: any) => {
+  sock.ev.on('messaging-history.set', async ({ contacts, lidPnMappings, messages, progress, syncType }: any) => {
     if (!current()) return
+    // Names first, so the threads they belong to are opened with them.
+    await hear(accountId, [...(contacts ?? []), ...(lidPnMappings ?? []).map((x: any) => ({ id: x.lid, phoneNumber: x.pn }))])
     const filed = await importHistory(accountId, messages ?? []).catch((e) => {
       mark(accountId, { error: say(e) })
       return 0
@@ -396,14 +592,45 @@ async function open(accountId: string) {
     trace(accountId, `history: ${status}`, { syncType: syncType ?? null })
   })
 
-  sock.ev.on('messages.upsert', async ({ messages, type }: any) => {
-    if (!current()) return
-    // 'append' is history backfill. Only 'notify' is genuinely new — but say so, because
-    // "nothing arrived" and "something arrived and was skipped" look identical otherwise.
-    if (type !== 'notify') return trace(accountId, `dropped: ${type} is not new mail`, { count: messages?.length ?? 0 })
-    for (const m of messages) await handle(accountId, m).catch((e) => mark(accountId, { error: say(e) }))
-  })
+  sock.ev.on('messages.upsert', (u: any) => current() && void arrived(accountId, u))
 }
+
+/**
+ * Messages, as they come in.
+ *
+ * 'notify' is one arriving now. 'append' is one WhatsApp kept for us because nothing was
+ * listening when it came: the app was closed, or the laptop asleep. Those used to be thrown
+ * away, which on a laptop was every night's.
+ *
+ * Filed first and looked at once they have stopped coming, because they come all at once and in
+ * no order: the question may be followed by a newer one, or by what the owner answered from the
+ * phone. `answerLate` then replies to the chats that are recent enough, and the rest are with a
+ * person.
+ */
+export async function arrived(accountId: string, { messages, type }: { messages?: any[]; type: string }) {
+  const l = runtime(accountId)
+  const workspaceId = readMeta(accountId)?.workspace_id
+  for (const m of messages ?? [])
+    try {
+      const thread = await handle(accountId, m, { answer: type === 'notify' })
+      if (type === 'notify' || !thread || !workspaceId) continue
+      if (await withWorkspace({ workspaceId }, () => holdLate(workspaceId, thread))) l.late.add(thread)
+    } catch (e) {
+      mark(accountId, { error: say(e) })
+    }
+
+  if (!l.late.size || !workspaceId) return
+  if (l.lateTimer) clearTimeout(l.lateTimer)
+  l.lateTimer = setTimeout(() => {
+    const threads = [...l.late]
+    l.late.clear()
+    void answerLate(workspaceId, threads)
+  }, LATE_QUIET_MS)
+  l.lateTimer.unref?.()
+}
+
+/** How long nothing more has to come before the late ones are looked at. */
+const LATE_QUIET_MS = 5_000
 
 /** Exported so the close-handling rules are testable without a live socket. */
 export async function onConnection(accountId: string, u: any) {
@@ -421,6 +648,20 @@ export async function onConnection(accountId: string, u: any) {
     const phone = l.sock?.user?.id?.split(':')[0] ?? null
     const meta = readMeta(accountId)
     if (meta && phone && meta.phone !== phone) writeMeta(accountId, { ...meta, phone })
+
+    /*
+     * Who we are, for when somebody mentions us, the numbers the session already knows, and
+     * what every group is called.
+     *
+     * Asked each time rather than once at linking: it is a single question, and it is what
+     * puts names on threads that were imported before this file knew to ask. The groups come
+     * back as `groups.update`.
+     */
+    const me = l.sock?.user
+    await hear(accountId, [{ id: me?.id, lid: me?.lid, notify: me?.name ?? meta?.label }, ...mapped(accountId)])
+    await l.sock?.groupFetchAllParticipating?.().catch((e: unknown) =>
+      console.error(`[whatsapp] could not read the groups on ${accountId}:`, say(e)),
+    )
   }
 
   if (u.connection === 'close') {
@@ -492,6 +733,7 @@ function stop(accountId: string) {
 const removeFiles = (accountId: string) => {
   stop(accountId)
   live.delete(accountId)
+  books.delete(accountId)
   fs.rmSync(dir(accountId), { recursive: true, force: true })
 }
 
@@ -499,9 +741,9 @@ const removeFiles = (accountId: string) => {
  * Forget how to open the socket, without forgetting the number.
  *
  * For a session WhatsApp has ended. Everything Baileys wrote goes — `creds.json` and the
- * `*.json` key files beside it, none of which will authenticate again — while `meta.json`
- * and `state.json` stay, because those are the account and what it is doing, not the
- * session.
+ * `*.json` key files beside it, none of which will authenticate again — while `meta.json`,
+ * `state.json` and `names.json` stay, because those are the account, what it is doing and who
+ * it knows, not the session.
  *
  * The distinction is the fix for a real incident: `removeFiles` here took `meta.json` too,
  * so a number whose session dropped disappeared from the connectors page exactly as though
@@ -515,8 +757,8 @@ const dropCredentials = (accountId: string) => {
 
   try {
     for (const name of fs.readdirSync(dir(accountId))) {
-      // Everything Baileys owns. `meta.json` and `state.json` are ours and are kept.
-      if (name === 'meta.json' || name === 'state.json') continue
+      // Everything Baileys owns. These three are ours and are kept.
+      if (['meta.json', 'state.json', 'names.json'].includes(name)) continue
       fs.rmSync(path.join(dir(accountId), name), { recursive: true, force: true })
     }
   } catch (e) {
@@ -583,6 +825,8 @@ export type Parsed = {
    */
   phone: string | null
   senderName: string | null
+  /** Who wrote it, where that is not the chat itself: in a group, and nowhere else. */
+  senderJid: string | null
   text: string
   messageId: string
   /** When WhatsApp says it was sent, not when we got round to it. */
@@ -626,6 +870,9 @@ export function mediaOf(content: any, messageId: string): Media | null {
   return null
 }
 
+/** A privacy id's digits are nobody's number, so only enough of them to tell two people apart. */
+const unnamed = (jid: string) => `WhatsApp contact …${jid.split('@')[0].slice(-4)}`
+
 /** The digits of a phone JID, or null for anything that is not one. */
 const digits = (jid: string | undefined | null) =>
   jid && jid.endsWith('@s.whatsapp.net') ? jid.split('@')[0].split(':')[0] : null
@@ -655,14 +902,20 @@ export function parse(m: any): Parsed | null {
   // A file on its own is a message; a sticker with no caption still is not.
   if (!text.trim() && !media) return null
 
+  // Beside the key in history, inside it on a live message.
+  const senderJid: string | null = isGroup(jid) ? (m.key?.participant || m.participant || null) : null
+
   return {
     jid,
     fromMe: !!m.key?.fromMe,
     // Seconds since the epoch, and sometimes a Long rather than a number.
     at: m.messageTimestamp ? new Date(Number(m.messageTimestamp) * 1000) : null,
-    // The chat's own JID first; for a @lid chat, the alternate one WhatsApp sends with it.
-    phone: digits(jid) ?? digits(m.key?.remoteJidAlt) ?? digits(m.key?.senderPn),
-    senderName: m.pushName ?? null,
+    // The sender's own JID first; for a @lid, the alternate one WhatsApp sends with it.
+    phone: isGroup(jid)
+      ? (digits(senderJid) ?? digits(m.key?.participantAlt))
+      : (digits(jid) ?? digits(m.key?.remoteJidAlt) ?? digits(m.key?.senderPn)),
+    senderName: m.pushName || null,
+    senderJid,
     text: text.trim() || `[sent ${media!.name}]`,
     messageId: `whatsapp:${jid}:${m.key?.id ?? ''}`,
     media,
@@ -705,6 +958,8 @@ async function downloadMedia(accountId: string, m: any, media: Media): Promise<F
  */
 async function phoneFor(accountId: string, jid: string): Promise<string | null> {
   if (!jid.endsWith('@lid')) return null
+  const told = phoneIn(heldBook(accountId).book, jid)
+  if (told) return told
   const lid = jid.split('@')[0]
 
   try {
@@ -724,6 +979,37 @@ async function phoneFor(accountId: string, jid: string): Promise<string | null> 
    * number to address the chat at all, so it is always there for a chat we can reply to.
    */
   return onlyDigits(readJson<string | null>(file(accountId, `lid-mapping-${lid}_reverse.json`), null))
+}
+
+/** Every one of those the session holds, except what is known already. A file each. */
+function mapped(accountId: string): Told[] {
+  const { book } = heldBook(accountId)
+  try {
+    return fs.readdirSync(dir(accountId)).flatMap((name) => {
+      const lid = /^lid-mapping-(\d+)_reverse\.json$/.exec(name)?.[1]
+      if (!lid || book[`${lid}@lid`]?.alt) return []
+      const phone = onlyDigits(readJson<string | null>(file(accountId, name), null))
+      return phone ? [{ id: `${lid}@lid`, phoneNumber: `${phone}@s.whatsapp.net` }] : []
+    })
+  } catch {
+    return []
+  }
+}
+
+/**
+ * What a group is called, when a message arrives in one nobody has told us about.
+ *
+ * Rare: the list is read on connecting, and joining one announces it. Never during an import,
+ * where a group this number has since left would be asked about once per message.
+ */
+async function askSubject(accountId: string, jid: string) {
+  const sock = runtime(accountId).sock
+  try {
+    const told = jid.endsWith('@newsletter') ? await sock?.newsletterMetadata?.('jid', jid) : await sock?.groupMetadata?.(jid)
+    if (told) await learn(accountId, [{ ...told, id: jid }])
+  } catch {
+    // Nameless for now, and the thread says so. The next message asks again.
+  }
 }
 
 /** A phone number out of whatever shape it arrived in, or null if there is none in it. */
@@ -762,6 +1048,17 @@ export async function handle(
     return trace(accountId, 'dropped: nothing to file', { kinds, jid: m?.key?.remoteJid })
   }
 
+  // Before the thread is opened, so it opens with their name on it. Our own messages carry
+  // ours, which is not the name of whoever they were sent to.
+  if (!parsed.fromMe)
+    await learn(accountId, [
+      {
+        id: parsed.senderJid ?? parsed.jid,
+        phoneNumber: parsed.phone && `${parsed.phone}@s.whatsapp.net`,
+        notify: parsed.senderName,
+      },
+    ])
+
   // Looked up before the scope opens: it reads the session on disk, not the database.
   const phone = parsed.phone ?? (await phoneFor(accountId, parsed.jid))
   const attachments = parsed.media && media ? [await downloadMedia(accountId, m, parsed.media)] : undefined
@@ -770,6 +1067,38 @@ export async function handle(
     jid: parsed.jid,
     file: parsed.media?.name ?? null,
   })
+
+  /*
+   * A group, where the thread is with all of them and each message says who wrote it.
+   *
+   * The contact is the group. Filing it under whoever happened to speak first put one
+   * person's name on everybody's conversation. And it stops here: see the top of this file.
+   */
+  if (isGroup(parsed.jid)) {
+    if (answer && !nameIn(heldBook(accountId).book, parsed.jid)) await askSubject(accountId, parsed.jid)
+    const name = nameIn(heldBook(accountId).book, parsed.jid)
+    return withWorkspace({ workspaceId: meta.workspace_id }, async () => {
+      const customer = await identify(meta.workspace_id, { channel: 'whatsapp', externalId: parsed.jid, name })
+      const conversation = await openThread(meta.workspace_id, customer.id, 'whatsapp', `${accountId}:${parsed.jid}`)
+      if (!conversation.is_group || (name && name !== conversation.group_subject))
+        await subject(meta.workspace_id, conversation.id, name)
+      const filed = await record(meta.workspace_id, conversation.id, {
+        direction: parsed.fromMe ? 'out' : 'in',
+        body: parsed.text,
+        author: parsed.fromMe ? meta.label : null,
+        speaker: parsed.fromMe ? 'team' : 'customer',
+        externalId: parsed.messageId,
+        at: parsed.at,
+        senderJid: parsed.senderJid,
+        senderName: parsed.fromMe ? null : parsed.senderName,
+      })
+      for (const file of (filed && attachments) ?? []) await attachFile(meta.workspace_id, filed!.id, file)
+      return conversation.id
+    })
+  }
+
+  // What the address book calls them, and failing that what they call themselves.
+  const name = nameIn(heldBook(accountId).book, parsed.jid)
 
   /*
    * Sent from the phone rather than to it.
@@ -787,6 +1116,7 @@ export async function handle(
       const customer = await identify(meta.workspace_id, {
         channel: 'whatsapp',
         externalId: parsed.jid,
+        name,
         phone,
       })
       const conversation = await openThread(
@@ -813,7 +1143,7 @@ export async function handle(
     })
 
   /*
-   * Backfill: file it against the same thread the live path would, and stop.
+   * Backfill, or late: file it against the same thread the live path would, and stop.
    *
    * The thread is opened the same way, so a chat that later writes in lands on the history
    * already imported rather than starting again beside it.
@@ -823,7 +1153,7 @@ export async function handle(
       const customer = await identify(meta.workspace_id, {
         channel: 'whatsapp',
         externalId: parsed.jid,
-        name: parsed.senderName,
+        name,
         phone,
       })
       const conversation = await openThread(
@@ -832,13 +1162,14 @@ export async function handle(
         'whatsapp',
         `${accountId}:${parsed.jid}`,
       )
-      await record(meta.workspace_id, conversation.id, {
+      const filed = await record(meta.workspace_id, conversation.id, {
         direction: 'in',
         body: parsed.text,
         speaker: 'customer',
         externalId: parsed.messageId,
         at: parsed.at,
       })
+      for (const file of (filed && attachments) ?? []) await attachFile(meta.workspace_id, filed!.id, file)
       return conversation.id
     })
 
@@ -849,7 +1180,7 @@ export async function handle(
       // reply has to go back out through the one that received it.
       channelRef: `${accountId}:${parsed.jid}`,
       from: parsed.jid,
-      name: parsed.senderName,
+      name,
       // The number on the message, or the one the session has mapped to this lid.
       phone,
       text: parsed.text,

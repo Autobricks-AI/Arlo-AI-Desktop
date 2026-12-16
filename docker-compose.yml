@@ -57,7 +57,8 @@ services:
       DATABASE_URL_OWNER: postgresql://arlo_owner:${ARLO_OWNER_PASSWORD:?set ARLO_OWNER_PASSWORD in .env}@db:5432/arlo
       DATABASE_SCHEMA: arlo
       # What the browser actually types. The widget snippet, Telegram webhook addresses and
-      # OAuth redirects are all built from this, so a wrong value is not cosmetic.
+      # OAuth redirects are all built from this, so a wrong value is not cosmetic. An address
+      # saved in Settings wins over it.
       PUBLIC_URL: ${PUBLIC_URL:-http://127.0.0.1:9005}
       # Telegram, fetched rather than pushed.
       #
@@ -73,9 +74,9 @@ services:
       # One worker: prod.mjs clusters for a server answering many people at once, which is
       # not what this is. Raise it if you are running Arlo for a team.
       WEB_WORKERS: 1
-      # The only chat provider this build talks to. Optional here because Settings can save
-      # it later, until one exists the bot declines and hands every question to a person
-      # rather than inventing an answer.
+      # The standard chat provider. Optional here because Settings can save it later, or
+      # another company's key instead. Until one exists the bot declines and hands every
+      # question to a person rather than inventing an answer.
       AUTOBRICKS_API_KEY: ${AUTOBRICKS_API_KEY:-}
       AUTOBRICKS_MODEL: ${AUTOBRICKS_MODEL:-}
       EMBEDDINGS_URL: ${EMBEDDINGS_URL:-}
@@ -101,6 +102,10 @@ services:
       # Encrypts connector tokens at rest. Do NOT rotate casually: every secret already
       # stored reads as absent afterwards, and mailboxes and bots stop working at once.
       SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY in .env - see .env.example}
+    # So a model running on this machine (Ollama, LM Studio) can be connected in Settings as
+    # http://host.docker.internal:11434/v1. Docker Desktop has the name already; Linux does not.
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
     ports:
       # Loopback, for the reason at the top of this file.
       - '127.0.0.1:9005:9005'

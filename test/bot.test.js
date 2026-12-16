@@ -10,6 +10,7 @@ import test from 'node:test'
 
 import { useSchema } from './helper.js'
 const db_ = await useSchema('bot')
+await db_.mute()
 const auth = await import('../src/server/auth.ts')
 const bots = await import('../src/server/bot.ts')
 const kb = await import('../src/server/kb.ts')
@@ -101,8 +102,8 @@ const main = await bots.create(ws, {
  * assigned to — the agent-level tests below would otherwise all prove the same one thing.
  */
 const MAIN_CONNECTIONS = [
-  { channel: 'web', connection_ref: 'w1' },
-  { channel: 'web', connection_ref: 'help' },
+  { channel: 'telegram', connection_ref: 'w1' },
+  { channel: 'telegram', connection_ref: 'help' },
 ]
 await bots.save(ws, main.id, { connections: MAIN_CONNECTIONS })
 
@@ -156,8 +157,15 @@ test('the confidence floor is clamped, never trusted', async () => {
 test('an empty model means the server default, not a model called empty string', async () => {
   assert.equal((await bots.save(ws, main.id, { model: '  ' })).model, null)
   assert.equal((await bots.save(ws, main.id, { model: 'openai/gpt-4.1' })).model, 'openai/gpt-4.1')
-  // An empty string is how the form clears it; null means 'leave as it is'.
+  // An empty string clears it, and so does null. Only leaving it out means 'leave as it is'.
   await bots.save(ws, main.id, { model: '' })
+
+  // And back again. The form sends null for "Default", which used to read as "leave it as it
+  // was", so a chatbot given a model of its own could never be handed back.
+  const pinned = await bots.create(ws, { name: 'Pinned', model: 'openai:gpt-6-luna' })
+  assert.equal((await bots.save(ws, pinned.id, { name: 'Pinned' })).model, 'openai:gpt-6-luna', 'left out, so untouched')
+  assert.equal((await bots.save(ws, pinned.id, { model: null })).model, null)
+  await bots.remove(ws, pinned.id)
 })
 
 // ---------------------------------------------------------------- the prompt
@@ -204,26 +212,26 @@ test('turning off strict knowledge changes the instruction, not just the label',
 test('an unassigned connection routes to nobody, however many bots exist', async () => {
   // A connector that answers because a bot exists somewhere in the workspace replies to
   // strangers on a channel nobody pointed a bot at. Filed and left to a person instead.
-  assert.equal(await bots.routeTo(ws, 'web', 'never-seen-widget'), null)
+  assert.equal(await bots.routeTo(ws, 'telegram', 'never-seen-line'), null)
 })
 
 test('an assigned connection goes to its own bot, not the default', async () => {
   const sales = await bots.create(ws, {
     name: 'Sales',
-    connections: [{ channel: 'web', connection_ref: 'pricing-widget' }],
+    connections: [{ channel: 'telegram', connection_ref: 'pricing-line' }],
   })
-  assert.equal((await bots.routeTo(ws, 'web', 'pricing-widget')).id, sales.id)
+  assert.equal((await bots.routeTo(ws, 'telegram', 'pricing-line')).id, sales.id)
   // And only to that connection — the bot next door does not inherit it.
-  assert.equal(await bots.routeTo(ws, 'web', 'help-widget'), null)
+  assert.equal(await bots.routeTo(ws, 'telegram', 'help-line'), null)
   await bots.remove(ws, sales.id)
 })
 
 test('a connection belongs to one bot, and assigning it again moves it', async () => {
-  const a = await bots.create(ws, { name: 'A', connections: [{ channel: 'web', connection_ref: 'shared' }] })
-  const b = await bots.create(ws, { name: 'B', connections: [{ channel: 'web', connection_ref: 'shared' }] })
+  const a = await bots.create(ws, { name: 'A', connections: [{ channel: 'telegram', connection_ref: 'shared' }] })
+  const b = await bots.create(ws, { name: 'B', connections: [{ channel: 'telegram', connection_ref: 'shared' }] })
 
-  // Two bots on one widget would both answer and the customer would see every reply twice.
-  assert.equal((await bots.routeTo(ws, 'web', 'shared')).id, b.id)
+  // Two bots on one connection would both answer and the customer would see every reply twice.
+  assert.equal((await bots.routeTo(ws, 'telegram', 'shared')).id, b.id)
   assert.deepEqual(await bots.assignments(ws, a.id), [])
 
   await bots.remove(ws, a.id)
@@ -234,15 +242,15 @@ test('a disabled bot routes to nobody', async () => {
   const paused = await bots.create(ws, {
     name: 'Paused',
     mode: 'paused',
-    connections: [{ channel: 'web', connection_ref: 'quiet-widget' }],
+    connections: [{ channel: 'telegram', connection_ref: 'quiet-line' }],
   })
   // Somebody switched this one off deliberately.
-  assert.equal(await bots.routeTo(ws, 'web', 'quiet-widget'), null)
+  assert.equal(await bots.routeTo(ws, 'telegram', 'quiet-line'), null)
   await bots.remove(ws, paused.id)
 })
 
 test('the connection is read off the channel reference every channel already writes', () => {
-  assert.equal(bots.connectionOf('widget-abc:visitor-1'), 'widget-abc')
+  assert.equal(bots.connectionOf('line-abc:visitor-1'), 'line-abc')
   assert.equal(bots.connectionOf('bot123:-100200'), 'bot123')
   assert.equal(bots.connectionOf('acct:6591234567@s.whatsapp.net'), 'acct')
   assert.equal(bots.connectionOf(''), '')
@@ -297,7 +305,7 @@ test('the agent answers from only what its bot is connected to', async () => {
   stubModel()
   await bots.save(ws, main.id, { baseIds: [base] })
 
-  const r = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-scope', from: 'v-scope', text: 'refund policy?' })
+  const r = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-scope', from: 'v-scope', text: 'refund policy?' })
   assert.equal(r.status, 'answered')
   assert.ok(r.cited.length)
   assert.ok(!r.cited.some((c) => c.title === 'Margins'), 'the bot cited a source it is not connected to')
@@ -315,11 +323,11 @@ test('the confidence floor is enforced after the model answers', async () => {
   stubModel({ confidence: 0.5, handoff: false })
 
   await bots.save(ws, main.id, { confidence_floor: 0.4 })
-  const under = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-f1', from: 'v-f1', text: 'refund policy?' })
+  const under = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-f1', from: 'v-f1', text: 'refund policy?' })
   assert.equal(under.status, 'answered')
 
   await bots.save(ws, main.id, { confidence_floor: 0.8 })
-  const over = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-f2', from: 'v-f2', text: 'refund policy?' })
+  const over = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-f2', from: 'v-f2', text: 'refund policy?' })
   assert.equal(over.status, 'handoff')
   assert.equal((await convo.get(ws, over.conversationId)).status, 'human')
 
@@ -329,7 +337,7 @@ test('the confidence floor is enforced after the model answers', async () => {
 test('a paused bot hands over instead of answering, and never asks the model', async () => {
   stubModel()
   await bots.save(ws, main.id, { mode: 'paused' })
-  const r = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-off', from: 'v-off', text: 'hello?' })
+  const r = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-off', from: 'v-off', text: 'hello?' })
 
   assert.equal(r.status, 'unavailable')
   assert.equal(r.reply, null)
@@ -348,7 +356,7 @@ test('a paused bot hands over instead of answering, and never asks the model', a
 test('a learning bot watches and says nothing, but still owns the thread', async () => {
   stubModel()
   await bots.save(ws, main.id, { mode: 'learning' })
-  const r = await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-learn', from: 'v-learn', text: 'do you deliver?' })
+  const r = await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-learn', from: 'v-learn', text: 'do you deliver?' })
 
   assert.equal(r.status, 'learning')
   assert.equal(r.reply, null)
@@ -393,9 +401,9 @@ test('a mode this build does not know is refused, not stored', async () => {
 test('the bot s chosen model is the one asked', async () => {
   stubModel()
   await bots.save(ws, main.id, { model: 'openai/gpt-4.1' })
-  await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-model', from: 'v-model', text: 'refund policy?' })
+  await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-model', from: 'v-model', text: 'refund policy?' })
   assert.equal(sent.at(-1).body.model, 'openai/gpt-4.1')
-  // An empty string is how the form clears it; null means 'leave as it is'.
+  // An empty string clears it, and so does null. Only leaving it out means 'leave as it is'.
   await bots.save(ws, main.id, { model: '' })
 })
 
@@ -403,20 +411,20 @@ test('the conversation records which bot answered it', async () => {
   stubModel()
   const sales = await bots.create(ws, {
     name: 'Sales',
-    connections: [{ channel: 'web', connection_ref: 'pricing' }],
+    connections: [{ channel: 'telegram', connection_ref: 'pricing' }],
   })
 
-  const mine = await agent.handle(ws, { channel: 'web', channelRef: 'pricing:v-1', from: 'v-1', text: 'how much?' })
-  const theirs = await agent.handle(ws, { channel: 'web', channelRef: 'help:v-2', from: 'v-2', text: 'refund policy?' })
+  const mine = await agent.handle(ws, { channel: 'telegram', channelRef: 'pricing:v-1', from: 'v-1', text: 'how much?' })
+  const theirs = await agent.handle(ws, { channel: 'telegram', channelRef: 'help:v-2', from: 'v-2', text: 'refund policy?' })
 
   assert.equal((await convo.get(ws, mine.conversationId)).bot_id, sales.id)
   assert.equal((await convo.get(ws, theirs.conversationId)).bot_id, main.id)
 
   /*
-   * Reassigning the widget must not rewrite who answered last week. The stamp is history,
+   * Reassigning the connection must not rewrite who answered last week. The stamp is history,
    * not a recomputed view of current routing.
    */
-  await bots.save(ws, main.id, { connections: [{ channel: 'web', connection_ref: 'pricing' }] })
+  await bots.save(ws, main.id, { connections: [{ channel: 'telegram', connection_ref: 'pricing' }] })
   assert.equal((await convo.get(ws, mine.conversationId)).bot_id, sales.id)
 
   await bots.remove(ws, sales.id)
@@ -444,9 +452,9 @@ test('a knowledge base from another workspace cannot be connected', async () => 
 })
 
 test('routing never crosses a workspace', async () => {
-  const sales = await bots.create(ws, { name: 'Sales', connections: [{ channel: 'web', connection_ref: 'shared-ref' }] })
+  const sales = await bots.create(ws, { name: 'Sales', connections: [{ channel: 'telegram', connection_ref: 'shared-ref' }] })
   // The same connection string in another workspace is a different connection entirely.
-  assert.equal(await bots.routeTo(other, 'web', 'shared-ref'), null)
+  assert.equal(await bots.routeTo(other, 'telegram', 'shared-ref'), null)
   await bots.remove(ws, sales.id)
 })
 
@@ -475,8 +483,8 @@ test('a new workspace starts with four categories, and no chatbot at all', async
   /*
    * And nothing answering yet.
    *
-   * There used to be a bot called Arlo here, connected to all four, so the widget worked the
-   * moment it was pasted. It was also a bot nobody had decided to have — carrying the
+   * There used to be a bot called Arlo here, connected to every channel, so it talked the
+   * moment one was connected. It was also a bot nobody had decided to have — carrying the
    * product's name, pointed at bases somebody else chose, talking to strangers before anyone
    * had read a word of what it would say.
    */
@@ -485,7 +493,7 @@ test('a new workspace starts with four categories, and no chatbot at all', async
   // Which is safe, because nothing routes to a bot that does not exist: the question is
   // filed and waits for a person.
   const { routeTo } = bots
-  assert.equal(await routeTo(fresh, 'web', 'anything'), null)
+  assert.equal(await routeTo(fresh, 'telegram', 'anything'), null)
 })
 
 test('the last knowledge base cannot be removed', async () => {
@@ -505,16 +513,16 @@ test('the last knowledge base cannot be removed', async () => {
  */
 test('a bot with no model of its own follows the server default', async () => {
   stubModel()
-  // An empty string is how the form clears it; null means 'leave as it is'.
+  // An empty string clears it, and so does null. Only leaving it out means 'leave as it is'.
   await bots.save(ws, main.id, { model: '' })
 
   const before = process.env.AUTOBRICKS_MODEL
   process.env.AUTOBRICKS_MODEL = ''
-  await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-default', from: 'v-default', text: 'refund policy?' })
+  await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-default', from: 'v-default', text: 'refund policy?' })
   assert.equal(sent.at(-1).body.model, 'autobricksai/gpt-4.1-mini', 'the built-in default moved')
 
   process.env.AUTOBRICKS_MODEL = 'autobricksai/gpt-4.1'
-  await agent.handle(ws, { channel: 'web', channelRef: 'w1:v-server', from: 'v-server', text: 'refund policy?' })
+  await agent.handle(ws, { channel: 'telegram', channelRef: 'w1:v-server', from: 'v-server', text: 'refund policy?' })
   assert.equal(sent.at(-1).body.model, 'autobricksai/gpt-4.1', 'AUTOBRICKS_MODEL should move every unpinned bot')
 
   process.env.AUTOBRICKS_MODEL = before
@@ -542,7 +550,7 @@ test('a draft is only unsaved when something actually differs', async () => {
     baseIds: [3, 1],
     resourceIds: [9, 2],
     connections: [
-      { channel: 'web', connection_ref: 'w1' },
+      { channel: 'telegram', connection_ref: 'w1' },
       { channel: 'email', connection_ref: 'm2' },
     ],
   }
@@ -554,7 +562,7 @@ test('a draft is only unsaved when something actually differs', async () => {
     resourceIds: [2, 9],
     connections: [
       { channel: 'email', connection_ref: 'm2' },
-      { channel: 'web', connection_ref: 'w1' },
+      { channel: 'telegram', connection_ref: 'w1' },
     ],
   }
   assert.equal(settled(base, shuffled), true, 'order is not a change')
@@ -563,7 +571,7 @@ test('a draft is only unsaved when something actually differs', async () => {
   assert.equal(settled(base, { ...base, resourceIds: [9] }), false)
   assert.equal(settled(base, { ...base, tools: [] }), false)
   assert.equal(
-    settled(base, { ...base, connections: [{ channel: 'web', connection_ref: 'w2' }] }),
+    settled(base, { ...base, connections: [{ channel: 'telegram', connection_ref: 'w2' }] }),
     false,
   )
 })

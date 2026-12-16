@@ -80,7 +80,7 @@ async function transcode(bytes: Buffer, args: (inPath: string, outPath: string) 
   try {
     await writeFile(inPath, bytes)
     const ok = await new Promise<boolean>((resolve) => {
-      const child = spawn('ffmpeg', args(inPath, outPath), { stdio: 'ignore' })
+      const child = spawn('ffmpeg', args(inPath, outPath), { stdio: 'ignore', windowsHide: true })
       const giveUp = setTimeout(() => child.kill('SIGKILL'), CONVERT_TIMEOUT)
       child.on('error', () => {
         clearTimeout(giveUp)

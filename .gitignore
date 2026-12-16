@@ -3,6 +3,8 @@ node_modules
 .nitro
 .tanstack
 dist
+# The installers, and the Postgres that goes in them. See desktop/build.mjs.
+desktop/build
 # Every shape of it: `.env`, `.env.local`, and any one-off copy made while debugging
 # (`.env.backup-before-pooler` was a real one: a full copy of production credentials that
 # sat untracked and unignored for two days because the old rule only matched the literal

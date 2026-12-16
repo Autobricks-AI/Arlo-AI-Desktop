@@ -17,7 +17,7 @@
 import * as z from 'zod'
 import type { Cite, Conversation } from './conversations.ts'
 import { get, open, recent, record, setAnswersLive, setStatus } from './conversations.ts'
-import { all, run } from './db.ts'
+import { all, asSystem, detached, outside, run, savepoint, withWorkspace } from './db.ts'
 import { identify, learn, get as customerOf } from './customers.ts'
 import { add as attach, forMessages } from './attachments.ts'
 import type { Incoming as File } from './attachments.ts'
@@ -103,6 +103,8 @@ export type Handled = {
     | 'waiting'
     /** The bot is in learning mode: filed, handed to a person, nothing said. */
     | 'learning'
+    /** Older than the bot may answer: filed and left to a person. See `answerLate`. */
+    | 'late'
     /**
      * Asked to take a thread while not live. Nothing has happened yet — the caller is being
      * asked whether to wake it, because switching a bot to live changes how it behaves on
@@ -137,7 +139,7 @@ export type Inbound = {
   channel: string
   /** The thread's id on its channel. */
   channelRef: string
-  /** Who sent it, in the channel's terms: phone number, chat id, widget token. */
+  /** Who sent it, in the channel's terms: phone number, chat id, email address. */
   from: string
   text: string
   /** The channel's message id, when it has one. The redelivery guard. */
@@ -218,6 +220,20 @@ export async function handle(workspaceId: number, inbound: Inbound): Promise<Han
   // Filed against the message that carried them, after it exists and only once.
   for (const file of inbound.attachments ?? []) await attach(workspaceId, filed.id, file)
 
+  return respond(workspaceId, conversation, inbound.text, inbound.at)
+}
+
+/** Sent longer ago than this bot may still answer. A channel that gives no time means now. */
+const tooOld = (bot: bots.Bot, at?: Date | string | null) =>
+  !!at && Date.now() - new Date(at).getTime() > bot.answer_within * 60_000
+
+/** What happens to a message once it is filed: who it goes to, and the reply if that is a bot. */
+async function respond(
+  workspaceId: number,
+  conversation: Conversation,
+  text: string,
+  at?: Date | string | null,
+): Promise<Handled> {
   /*
    * A person owns this thread, so stay out of it — a bot that keeps talking after a handoff
    * is worse than no bot.
@@ -252,7 +268,7 @@ export async function handle(workspaceId: number, inbound: Inbound): Promise<Han
    * a bot switched off. The message is filed and the thread goes to a person, the same as
    * having no model. A question must never quietly disappear because of a routing setting.
    */
-  const bot = await bots.routeTo(workspaceId, inbound.channel, bots.connectionOf(inbound.channelRef))
+  const bot = await bots.routeTo(workspaceId, conversation.channel, bots.connectionOf(conversation.channel_ref))
   if (!bot) {
     await setStatus(workspaceId, conversation.id, 'human')
     return { conversationId: conversation.id, reply: null, status: 'unavailable', cited: [] }
@@ -261,7 +277,7 @@ export async function handle(workspaceId: number, inbound: Inbound): Promise<Han
   /*
    * Recorded on the thread, not recomputed from routing later. Routing is a setting
    * somebody can change; a conversation belongs to the bot that actually answered it, and
-   * "show me this bot's messages" should not rewrite history when a widget is reassigned.
+   * "show me this bot's messages" should not rewrite history when a channel is reassigned.
    */
   if (conversation.bot_id !== bot.id)
     await run(`UPDATE conversations SET bot_id = ? WHERE workspace_id = ? AND id = ?`, bot.id, workspaceId, conversation.id)
@@ -282,7 +298,94 @@ export async function handle(workspaceId: number, inbound: Inbound): Promise<Han
     return { conversationId: conversation.id, reply: null, status: 'learning', cited: [] }
   }
 
-  return answer(workspaceId, conversation, inbound.text, bot)
+  /*
+   * Too old to answer, so a person decides whether it still needs one.
+   *
+   * Unless the thread has moved on since. A mailbox hands over its newest mail first, so an
+   * old message can be filed after a newer one that has already been answered.
+   */
+  if (tooOld(bot, at)) {
+    const last = (await recent(workspaceId, conversation.id, 1)).at(-1)
+    if (last?.direction === 'in' && new Date(last.created_at) <= new Date(at!))
+      await setStatus(workspaceId, conversation.id, 'human')
+    return { conversationId: conversation.id, reply: null, status: 'late', cited: [] }
+  }
+
+  return answer(workspaceId, conversation, text, bot)
+}
+
+// ---------------------------------------------------------------- what came while Arlo was closed
+
+/**
+ * Leave a thread with a person while the rest of what was missed comes in.
+ *
+ * For a channel that hands over everything at once and in no order. If Arlo is closed again
+ * before `answerLate` gets to the thread, a person has it, which is where it belongs.
+ * Returns whether the bot had it, so a thread somebody else is holding stays theirs.
+ */
+export const holdLate = async (workspaceId: number, conversationId: number) =>
+  (
+    await run(
+      `UPDATE conversations SET status = 'human' WHERE workspace_id = ? AND id = ? AND status = 'bot' AND NOT is_group`,
+      workspaceId,
+      conversationId,
+    )
+  ).changes > 0
+
+/**
+ * Go back to the threads that were left to a person only because of when their message came.
+ *
+ * Called once everything that was waiting is filed, because only then is it known how recent a
+ * chat is. A question from last night followed by one from ten minutes ago is a recent chat, and
+ * one the owner has answered from their phone since needs nothing. The newest message decides:
+ * recent enough is answered, anything older goes back to the person.
+ *
+ * One at a time. Nobody is watching this happen, and a burst of replies in the same second is
+ * what gets a WhatsApp number banned.
+ */
+export async function answerLate(workspaceId: number, conversationIds: Iterable<number>) {
+  for (const id of conversationIds)
+    try {
+      await detached(() =>
+        withWorkspace({ workspaceId }, async () => {
+          const { changes } = await run(
+            `UPDATE conversations SET status = 'bot'
+              WHERE workspace_id = ? AND id = ? AND status = 'human' AND assignee IS NULL`,
+            workspaceId,
+            id,
+          )
+          // Somebody has taken it over, or it is gone.
+          if (!changes) return
+          const conversation = await get(workspaceId, id)
+          const last = (await recent(workspaceId, id, 1)).at(-1)
+          if (conversation && last?.direction === 'in' && !endsConversation(last.body))
+            await respond(workspaceId, conversation, last.body, last.created_at)
+        }),
+      )
+    } catch (e) {
+      console.error('[agent] could not go back to conversation', id, e instanceof Error ? e.message : e)
+    }
+}
+
+/**
+ * Replies that were being written when Arlo was last closed.
+ *
+ * The message was filed, so no channel sends it again, and without this nobody would ever
+ * answer it. Claimed at once, before any channel is back and can start a reply of its own, and
+ * answered a little later, once there is something to send it through.
+ */
+export async function resumeAnswers() {
+  // System: every workspace on this computer, and the boot has no session.
+  const cut = await asSystem(() =>
+    all<{ id: number; workspace_id: number }>(
+      `UPDATE conversations SET status = 'human', answering = false
+        WHERE answering AND status = 'bot' RETURNING id, workspace_id`,
+    ),
+  )
+  if (cut.length)
+    setTimeout(async () => {
+      for (const c of cut) await answerLate(c.workspace_id, [c.id])
+    }, 20_000).unref?.()
 }
 
 /**
@@ -363,6 +466,7 @@ async function useTools(bot: bots.Bot, conversationSoFar: Message[], context: to
       role: 'assistant',
       content: turn.content ?? '',
       tool_calls: turn.calls.map((c) => ({ id: c.id, type: 'function' as const, function: { name: c.name, arguments: c.arguments } })),
+      raw: turn.raw,
     })
 
     for (const call of turn.calls) {
@@ -398,6 +502,7 @@ export async function handBack(
 ): Promise<Handled> {
   const conversation = await get(workspaceId, conversationId)
   if (!conversation) throw new Error('No such conversation')
+  if (conversation.is_group) throw new Error('Chatbots do not answer in group chats. Reply yourself instead.')
 
   const bot = await bots.routeTo(workspaceId, conversation.channel, bots.connectionOf(conversation.channel_ref))
   if (!bot) throw new Error('No chatbot answers this connection. Assign one on Chatbots first.')
@@ -453,11 +558,15 @@ export async function handBack(
  * query, read twice, is how those two cannot drift apart.
  */
 export type LiveTakeover = {
-  /** Threads a person is holding, all of which go back to the bot. */
+  /** Threads a person is holding that go back to the bot. */
   threads: number
   /** Of those, the ones it is the bot's turn to answer, which it answers at once. */
   answering: number
+  /** Waiting on an answer, but for longer than the bot may still give one. These stay put. */
+  older: number
 }
+
+type Held = { id: number; last_direction: string | null; last_body: string | null; last_at: string | null }
 
 /*
  * The threads this bot would answer, that a person is holding instead.
@@ -473,15 +582,15 @@ export type LiveTakeover = {
  * promises in words: answers customers on every connection it holds.
  */
 const heldByPeople = (workspaceId: number, botId: number) =>
-  all<{ id: number; last_direction: string | null; last_body: string | null }>(
-    `SELECT c.id, m.direction AS last_direction, m.body AS last_body
+  all<Held>(
+    `SELECT c.id, m.direction AS last_direction, m.body AS last_body, m.created_at AS last_at
        FROM conversations c
        LEFT JOIN LATERAL (
-         SELECT direction, body FROM messages
+         SELECT direction, body, created_at FROM messages
           WHERE workspace_id = c.workspace_id AND conversation_id = c.id
           ORDER BY created_at DESC, id DESC LIMIT 1
        ) m ON true
-      WHERE c.workspace_id = ? AND c.status = 'human' AND c.assignee IS NULL
+      WHERE c.workspace_id = ? AND c.status = 'human' AND c.assignee IS NULL AND NOT c.is_group
         AND EXISTS (
           SELECT 1 FROM bot_channels a
            WHERE a.workspace_id = c.workspace_id AND a.bot_id = ?
@@ -497,14 +606,21 @@ const heldByPeople = (workspaceId: number, botId: number) =>
  * Whose turn it is. The customer spoke last, and what they said was a question rather than a
  * goodbye -- a thread that ended on "thanks" is the bot's to hold, not to reply to.
  */
-const itsTurn = (r: { last_direction: string | null; last_body: string | null }) =>
-  r.last_direction === 'in' && !endsConversation(r.last_body)
+const itsTurn = (r: Held) => r.last_direction === 'in' && !endsConversation(r.last_body)
+
+/** Waiting on an answer for longer than this bot may give one, so going live leaves it alone. */
+const missed = (bot: bots.Bot, r: Held) => itsTurn(r) && tooOld(bot, r.last_at)
 
 /** What going live would do, for the dialog that asks. Changes nothing. */
 export async function liveTakeover(workspaceId: number, botId: number): Promise<LiveTakeover> {
-  const rows = await heldByPeople(workspaceId, botId)
-  return { threads: rows.length, answering: rows.filter(itsTurn).length }
+  const bot = await bots.get(workspaceId, botId)
+  if (!bot) return { threads: 0, answering: 0, older: 0 }
+  const held = await heldByPeople(workspaceId, botId)
+  const rows = held.filter((r) => !missed(bot, r))
+  return { threads: rows.length, answering: rows.filter(itsTurn).length, older: held.length - rows.length }
 }
+
+const HANDOVER_AT_ONCE = 4
 
 /**
  * Catch up on every conversation this bot now owns that nobody has claimed — the moment
@@ -516,18 +632,16 @@ export async function liveTakeover(workspaceId: number, botId: number): Promise<
  * who explicitly took a conversation over keeps it — a bot going live somewhere else must
  * never be the reason they lose it mid-conversation.
  *
- * The status flip is one cheap statement, for every row at once — the same shape as a bulk
- * status flip anywhere else, and for the same reason: whoever flipped this bot to live is looking
- * at a button, and a button that holds its request open for however many conversations were
- * waiting is a button that times out. Actually replying is a model call per conversation, so
- * the replies run concurrently rather than one at a time — but this function still resolves
- * only once every one of them has settled. Fire-and-forget is the caller's choice, not
- * this function's: `bot.ts` never awaits it, so the toggle itself returns at once, and a
- * test that wants every reply landed before it asserts can await this directly instead.
+ * The status flip is one cheap statement, for every row at once, and the replies follow a few
+ * at a time: a model call for every waiting conversation in the same second is a rate limit at
+ * the provider. This resolves only once every one of them has settled. Not waiting for that is
+ * the caller's choice: `bot.ts` never does, so the toggle itself returns at once, and a test
+ * that wants every reply landed before it asserts can await this directly instead.
  */
 export async function handOverBacklog(workspaceId: number, botId: number): Promise<void> {
   /*
-   * Claimed by the same statement that flips them, rather than selected and then flipped.
+   * Claimed by the statement that flips them. The rows read first are the ones the dialog
+   * counted, and say only what may be claimed.
    *
    * Two of these can overlap -- `save()` fires one per transition to live and never awaits
    * it, so a second save a moment later starts a second run while the first is still inside
@@ -535,43 +649,42 @@ export async function handOverBacklog(workspaceId: number, botId: number): Promi
    * both answer them, which reached the customer as two replies to one message, worded
    * differently because they were two independent calls. `RETURNING` makes the flip the
    * claim: the second run matches nothing, so it answers nothing.
-   *
-   * `EXISTS` rather than a join, because a conversation matching two of this bot's
-   * connections came back twice and was answered once per row.
    */
-  const owned = await all<{ id: number }>(
-    `UPDATE conversations v SET status = 'bot'
-      WHERE v.workspace_id = ? AND v.status = 'human' AND v.assignee IS NULL
-        AND EXISTS (
-          SELECT 1 FROM bot_channels c
-           WHERE c.workspace_id = v.workspace_id AND c.bot_id = ?
-             AND c.channel = v.channel
-             AND v.channel_ref LIKE c.connection_ref || ':%'
-        )
-      RETURNING v.id`,
-    workspaceId,
-    botId,
-  )
-  if (!owned.length) return
-
-  const bot = await bots.get(workspaceId, botId)
+  const { bot, owed } = await withWorkspace({ workspaceId }, async () => {
+    const bot = await bots.get(workspaceId, botId)
+    const rows = bot ? (await heldByPeople(workspaceId, botId)).filter((r) => !missed(bot, r)) : []
+    /*
+     * Only somebody still owed a reply. Everything else is caught up by the flip alone --
+     * including a thread whose last word was "thanks", which is owed nothing. Replying to
+     * a goodbye is bad enough once; this function would do it to every closed thread in
+     * the inbox in the same second.
+     */
+    const turn = rows.filter(itsTurn).map((r) => r.id)
+    const owed = await all<{ id: number; answering: boolean }>(
+      `UPDATE conversations SET status = 'bot', answering = id = ANY(?::int[])
+        WHERE workspace_id = ? AND id = ANY(?::int[]) AND status = 'human' AND assignee IS NULL
+        RETURNING id, answering`,
+      turn,
+      workspaceId,
+      rows.map((r) => r.id),
+    )
+    return { bot, owed: owed.filter((r) => r.answering) }
+  })
   if (!bot) return
 
-  await Promise.allSettled(
-    owned.map(async ({ id }) => {
-      const conversation = await get(workspaceId, id)
-      const last = (await recent(workspaceId, id, 1)).at(-1)
-      /*
-       * Only somebody still owed a reply. Everything else is caught up by the flip alone --
-       * including a thread whose last word was "thanks", which is owed nothing. Replying to
-       * a goodbye is bad enough once; this function would do it to every closed thread in
-       * the inbox in the same second.
-       */
-      if (!conversation || !last || last.direction !== 'in' || endsConversation(last.body)) return
-      try {
-        await answer(workspaceId, conversation, last.body, bot)
-      } catch (e) {
-        console.error('[agent] backlog handover failed for conversation', id, e instanceof Error ? e.message : e)
+  await Promise.all(
+    Array.from({ length: HANDOVER_AT_ONCE }, async () => {
+      for (let next = owed.shift(); next; next = owed.shift()) {
+        const { id } = next
+        try {
+          await withWorkspace({ workspaceId }, async () => {
+            const conversation = await get(workspaceId, id)
+            const last = (await recent(workspaceId, id, 1)).at(-1)
+            if (conversation && last?.direction === 'in') await answer(workspaceId, conversation, last.body, bot)
+          })
+        } catch (e) {
+          console.error('[agent] backlog handover failed for conversation', id, e instanceof Error ? e.message : e)
+        }
       }
     }),
   )
@@ -703,6 +816,9 @@ export async function answer(
     return { conversationId: conversation.id, reply: null, status: 'unavailable', cited: [] }
   }
 
+  // Until somebody has replied, which `record()` clears. See `resumeAnswers`.
+  if (!preview) await run(`UPDATE conversations SET answering = true WHERE workspace_id = ? AND id = ?`, workspaceId, conversation.id)
+
   /*
    * Both guarded, for the reason the tool pass below already is: `embed()` throws on a key
    * that is configured and failing, and `retrieve()`'s own `?? []` handles a null return
@@ -712,6 +828,9 @@ export async function answer(
    * platform never redelivers: the customer's question was not filed, not answered, and
    * absent from the inbox, with one console line as the only trace. That is the exact
    * "silent drop" the README says cannot happen.
+   *
+   * In savepoints, because catching an SQL error is not enough on its own: Postgres refuses
+   * every later statement in the same transaction, the one that files the reply included.
    *
    * Failing to either is a thinner answer, not no answer — an empty retrieval hands the
    * thread to a person further down, which is the honest outcome and already handled.
@@ -732,14 +851,17 @@ export async function answer(
 
   let examples: Awaited<ReturnType<typeof examplesFor>> = []
   try {
-    examples = await examplesFor(workspaceId, bot.id, question, 3, vars)
+    examples = await savepoint(() => examplesFor(workspaceId, bot.id, question, 3, vars), { yielding: true })
   } catch (e) {
     console.error('[agent] could not read examples:', e instanceof Error ? e.message : e)
   }
 
   let passages: Awaited<ReturnType<typeof retrieve>> = []
   try {
-    passages = await retrieve(workspaceId, question, { scope: await knowledgeScope(workspaceId, bot) })
+    passages = await savepoint(
+      async () => retrieve(workspaceId, question, { scope: await knowledgeScope(workspaceId, bot) }),
+      { yielding: true },
+    )
   } catch (e) {
     console.error('[agent] retrieval failed:', e instanceof Error ? e.message : e)
   }
@@ -750,7 +872,8 @@ export async function answer(
     uri: p.uri,
   }))
 
-  if (!(await available(workspaceId))) {
+  // `outside`, because it reads the provider on a connection of its own.
+  if (!(await outside(() => available(workspaceId)))) {
     /*
      * No model configured. The message is filed and the thread goes to a person, rather
      * than being silently dropped — an unconfigured deployment must not swallow customer
@@ -815,7 +938,7 @@ export async function answer(
     scope: await knowledgeScope(workspaceId, bot),
   }
   try {
-    await useTools(bot, conversationSoFar, context)
+    await savepoint(() => useTools(bot, conversationSoFar, context), { yielding: true })
   } catch (e) {
     // A tool pass that fails costs the tools, not the answer.
     console.error('[agent] tool pass failed:', e instanceof Error ? e.message : e)
@@ -1060,7 +1183,7 @@ export async function preview(
   const nowhere: Conversation = {
     id: 0,
     customer_id: 0,
-    channel: 'web',
+    channel: 'playground',
     channel_ref: 'playground',
     subject: null,
     status: 'bot',
@@ -1070,6 +1193,8 @@ export async function preview(
     last_at: '',
     harvested_at: null,
     answers_live: true,
+    is_group: false,
+    group_subject: null,
   }
 
   /*

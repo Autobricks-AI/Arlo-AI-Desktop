@@ -11,11 +11,12 @@
  *   send()    the reply path
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { all, asSystem, one, run, withWorkspace } from '../db.ts'
+import { afterCommit, all, asSystem, one, run, withWorkspace } from '../db.ts'
 import { ownsSingletons, singleton } from '../singleton.ts'
 import { openOrNull, seal } from '../secrets.ts'
 import { WEBHOOK, take } from '../throttle.ts'
-import { handle as ask } from '../agent.ts'
+import { isTransient } from '../webhook.ts'
+import { answerLate, handle as ask } from '../agent.ts'
 import { MAX_BYTES } from '../attachments.ts'
 import type { Incoming as File } from '../attachments.ts'
 import { byToken } from '../resources.ts'
@@ -48,6 +49,19 @@ export type Bot = {
 
 type Row = Bot & { workspace_id: number; token_enc: string; secret: string }
 
+/**
+ * `fetch`, with a failure somebody can act on. On its own it says only "fetch failed", on the
+ * form where a person has just pasted a token, and keeps the reason one level down.
+ */
+const reach = (url: string, init: RequestInit) =>
+  fetch(url, init).catch((cause) => {
+    throw new Error(
+      `Could not reach Telegram (${cause?.cause?.code ?? cause?.name}). Check this computer's internet connection, ` +
+        `and that no VPN or firewall is blocking api.telegram.org, then try again.`,
+      { cause },
+    )
+  })
+
 /** Where Telegram should send this bot's updates. */
 export const webhookUrl = (base: string, botId: string) => `${base.replace(/\/+$/, '')}/api/telegram/${botId}`
 
@@ -63,7 +77,7 @@ export const webhookUrl = (base: string, botId: string) => `${base.replace(/\/+$
  */
 async function upload<T>(token: string, method: string, form: FormData): Promise<T> {
   // No content-type header: fetch sets it, with the boundary, which cannot be written by hand.
-  const res = await fetch(API(token, method), {
+  const res = await reach(API(token, method), {
     method: 'POST',
     body: form,
     signal: AbortSignal.timeout(120_000),
@@ -74,7 +88,7 @@ async function upload<T>(token: string, method: string, form: FormData): Promise
 }
 
 async function telegram<T>(token: string, method: string, body?: object): Promise<T> {
-  const res = await fetch(API(token, method), {
+  const res = await reach(API(token, method), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body ?? {}),
@@ -141,7 +155,7 @@ export async function add(workspaceId: number, { label, token, base }: { label?:
    * Calling the loop directly here did nothing at all — the bot connected, the card said it
    * was receiving by polling, and nothing arrived until the next restart.
    */
-  if (mode === 'polling') void startPolling(botId)
+  if (mode === 'polling') afterCommit(() => startPolling(botId))
   return added
 }
 
@@ -162,9 +176,7 @@ export async function add(workspaceId: number, { label, token, base }: { label?:
  * while a webhook is registered, so a bot changing direction must clear the old one first.
  */
 async function register(token: string, botId: string, secret: string, base: string): Promise<'webhook' | 'polling'> {
-  const forced = process.env.TELEGRAM_POLLING === '1' || process.env.TELEGRAM_POLLING === 'true'
-
-  if (!forced) {
+  if (!alwaysPolls()) {
     try {
       await telegram(token, 'setWebhook', {
         url: webhookUrl(base, botId),
@@ -210,8 +222,8 @@ export async function remove(workspaceId: number, botId: string) {
  * Register the webhook again, for a bot whose registration failed or was cleared.
  *
  * The token is already stored and already verified, so a retry must not mean pasting it
- * again — the usual cause is that this instance was unreachable for a moment, or that
- * PUBLIC_URL was wrong when the bot was connected and is right now.
+ * again — the usual cause is that this instance was unreachable for a moment, or that its
+ * address was wrong when the bot was connected and is right now.
  */
 export async function retry(workspaceId: number, botId: string, base: string) {
   const row = await one<Row>(`SELECT * FROM telegram_bots WHERE workspace_id = ? AND id = ?`, workspaceId, botId)
@@ -231,11 +243,14 @@ export async function retry(workspaceId: number, botId: string, base: string) {
     workspaceId,
     botId,
   )
-  if (mode === 'polling') void startPolling(botId)
+  if (mode === 'polling') afterCommit(() => startPolling(botId))
   else stopPolling(botId)
 
   return (await get(workspaceId, botId))!
 }
+
+/** Whether this install fetches its messages and never asks for a webhook, whatever its address. */
+export const alwaysPolls = () => process.env.TELEGRAM_POLLING === '1' || process.env.TELEGRAM_POLLING === 'true'
 
 /** Let a sender through, and drop them from the pending list. */
 export async function allow(workspaceId: number, botId: string, sender: string) {
@@ -365,7 +380,7 @@ async function download(token: string, file: NonNullable<Parsed['file']>): Promi
 
   try {
     const where = await telegram<{ file_path: string }>(token, 'getFile', { file_id: file.id })
-    const res = await fetch(`https://api.telegram.org/file/bot${token}/${where.file_path}`, {
+    const res = await reach(`https://api.telegram.org/file/bot${token}/${where.file_path}`, {
       signal: AbortSignal.timeout(60_000),
     })
     if (res.ok) record.bytes = Buffer.from(await res.arrayBuffer())
@@ -380,7 +395,8 @@ export type Handled =
   /** Over the limit. Not a refusal — the route answers 429 so Telegram redelivers. */
   | { status: 'deferred'; retryAfterMs: number }
   | { status: 'refused'; sender: string }
-  | { status: 'handled'; conversationId: number }
+  /** `late`: too old to answer, so it was left to a person. See `answerLate` in agent.ts. */
+  | { status: 'handled'; conversationId: number; late: boolean }
 
 /**
  * `!==` on a secret bails out on the first differing byte, and a stranger who can measure
@@ -481,7 +497,7 @@ async function accept(row: Row, update: unknown): Promise<Handled> {
       externalId: parsed.messageId,
       at: parsed.at,
     })
-    return { status: 'handled' as const, conversationId: result.conversationId }
+    return { status: 'handled' as const, conversationId: result.conversationId, late: result.status === 'late' }
   })
 }
 
@@ -580,6 +596,8 @@ const POLL_GEN: number = ((globalThis as any).__arloTgPollGen = (((globalThis as
  */
 const POLL_SECONDS = 25
 const POLL_TIMEOUT_MS = (POLL_SECONDS + 10) * 1000
+/** Updates per request. The most Telegram gives. */
+const BATCH = 100
 
 /**
  * `getUpdates`, with a deadline long enough to let it wait.
@@ -588,12 +606,13 @@ const POLL_TIMEOUT_MS = (POLL_SECONDS + 10) * 1000
  * call that should answer at once, and fatal for one designed to say nothing for 25.
  */
 async function getUpdates(token: string, offset: number | null) {
-  const res = await fetch(API(token, 'getUpdates'), {
+  const res = await reach(API(token, 'getUpdates'), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       timeout: POLL_SECONDS,
       allowed_updates: ['message'],
+      limit: BATCH,
       ...(offset === null ? {} : { offset }),
     }),
     signal: AbortSignal.timeout(POLL_TIMEOUT_MS),
@@ -632,6 +651,8 @@ async function loop(botId: string) {
   const me = { stop: false, gen: POLL_GEN }
   polling.set(botId, me)
 
+  /** Chats left to a person for being too old, until everything that was waiting is in. */
+  const late = new Set<number>()
   let failures = 0
   while (!me.stop) {
     try {
@@ -673,18 +694,41 @@ async function loop(botId: string) {
           )) ?? row)
         : row
 
+      /*
+       * The offset moves only past what was actually dealt with. An update over the rate limit,
+       * or one that met a database that was briefly away, stops the batch where it is and the
+       * next poll fetches it again. Moving past it would lose the message for good.
+       */
+      let handled: number | null = null
+      let pause = 0
       for (const update of updates) {
         // One bad update must not cost the batch, and must not stall the offset behind it.
         try {
-          await accept(fresh, update)
+          const result = await accept(fresh, update)
+          if (result.status === 'deferred') {
+            pause = Math.min(30_000, Math.max(1_000, result.retryAfterMs))
+            break
+          }
+          if (result.status === 'handled' && result.late) late.add(result.conversationId)
         } catch (e) {
           console.error(`[telegram] ${botId}: could not handle update:`, e instanceof Error ? e.message : e)
+          if (isTransient(e)) {
+            pause = 5_000
+            break
+          }
         }
+        handled = update.update_id
       }
 
-      if (updates.length) {
-        const newest = Math.max(...updates.map((u) => u.update_id))
-        await asSystem(() => run(`UPDATE telegram_bots SET poll_offset = ? WHERE id = ?`, newest, botId))
+      if (handled !== null)
+        await asSystem(() => run(`UPDATE telegram_bots SET poll_offset = ? WHERE id = ?`, handled, botId))
+
+      if (pause) await new Promise((r) => setTimeout(r, pause))
+      // A full batch means there is more behind it, which may hold a newer message from the same
+      // chat. Only once the last of it is in is it known which chats really went quiet.
+      else if (late.size && updates.length < BATCH) {
+        await answerLate(row.workspace_id, late)
+        late.clear()
       }
     } catch (e) {
       /*

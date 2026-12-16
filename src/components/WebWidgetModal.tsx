@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react'
+import { CopyButton } from './CopyButton'
 import { Modal } from './Modal'
 
 /**
@@ -62,7 +63,7 @@ export function WebWidgetModal({
             which stays secret.
           </p>
           <div className="row">
-            <button onClick={() => navigator.clipboard?.writeText(snippet)}>Copy</button>
+            <CopyButton text={snippet} />
             <button className="ghost" onClick={onClose}>
               Done
             </button>

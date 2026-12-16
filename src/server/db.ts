@@ -89,6 +89,12 @@ const makePool = (connectionString: string) => {
     ssl: ssl(),
     max: Number(process.env.DATABASE_POOL ?? 10),
     /*
+     * Without this a request that cannot get a connection waits forever, and every request
+     * behind it does too: one slow burst turns into an app that answers nothing and logs
+     * nothing. Failing after a while is what lets a caller try the message again.
+     */
+    connectionTimeoutMillis: Number(process.env.DATABASE_CONNECT_TIMEOUT_MS ?? 15_000),
+    /*
      * search_path is set as part of establishing the connection, not afterwards. Doing it
      * in a `connect` handler races the first real query — pg does not await event
      * listeners — and a query that wins that race runs against the default path.
@@ -124,8 +130,144 @@ const appPool = () => (pool ??= makePool(url()))
  */
 const ownerPool = () => (systemUrl() === url() ? appPool() : (systemPool ??= makePool(systemUrl())))
 
-type Scope = { client: pg.PoolClient }
+/**
+ * The connection a scope runs on, held apart from the scope so a joined block can share it
+ * and so it can be handed back mid-request (see `outside`).
+ *
+ * `holder` is the scope whose turn it is: a nested same-workspace call joins only when it is
+ * made from the holder, which tells a call nested inside the running block from one started
+ * in parallel with it. `blocks` counts open savepoints; the connection cannot be released
+ * while any is open.
+ */
+type Conn = {
+  client: pg.PoolClient | null
+  opening?: Promise<pg.PoolClient>
+  kind: 'app' | 'owner'
+  holder: Scope | null
+  blocks: number
+  /** The scope that owned it has ended; a task still holding its store must not use it. */
+  closed?: boolean
+  /** Bumped each time the transaction ends, so a savepoint can tell its transaction is gone. */
+  epoch: number
+  /** What to start once the scope has ended and its work is committed. See `afterCommit`. */
+  after: (() => void)[]
+}
+
+type Scope = { conn: Conn; workspaceId?: number }
 const als = new AsyncLocalStorage<Scope>()
+
+const poolOf = (c: Conn) => (c.kind === 'owner' ? ownerPool() : appPool())
+
+/** The scope's connection, checking one out again if `outside` handed it back. */
+async function clientOf(s: Scope): Promise<pg.PoolClient> {
+  const c = s.conn
+  if (c.client) return c.client
+  if (c.closed) throw new Error('This database scope has ended; work started from it must run through detached().')
+  return (c.opening ??= (async () => {
+    const client = await poolOf(c).connect()
+    try {
+      await client.query('begin')
+      // set_config takes parameters; `set local app.x = $1` is not valid syntax, and
+      // building that string by hand would be an injection site.
+      if (s.workspaceId !== undefined)
+        await client.query(`select set_config('app.workspace_id', $1, true)`, [String(s.workspaceId)])
+    } catch (e) {
+      client.release(true)
+      throw e
+    } finally {
+      c.opening = undefined
+    }
+    c.client = client
+    return client
+  })())
+}
+
+/** End the scope's transaction and give the connection back. A no-op if it is already back. */
+async function finish(c: Conn, commit: boolean) {
+  const client = c.client
+  if (!client) return
+  c.client = null
+  c.epoch++
+  let broken = false
+  try {
+    await client.query(commit ? 'commit' : 'rollback')
+  } catch (e) {
+    broken = true
+    if (commit) await client.query('rollback').catch(() => {})
+    throw e
+  } finally {
+    client.release(broken)
+  }
+}
+
+async function open(kind: 'app' | 'owner', workspaceId?: number): Promise<Scope> {
+  const s: Scope = { conn: { client: null, kind, holder: null, blocks: 0, epoch: 0, after: [] }, workspaceId }
+  s.conn.holder = s
+  await clientOf(s)
+  return s
+}
+
+async function runIn<T>(s: Scope, fn: () => Promise<T>): Promise<T> {
+  try {
+    const out = await als.run(s, fn)
+    s.conn.closed = true
+    await finish(s.conn, true)
+    for (const start of s.conn.after) start()
+    return out
+  } catch (e) {
+    s.conn.closed = true
+    await finish(s.conn, false).catch(() => {})
+    throw e
+  }
+}
+
+/**
+ * Run `fn` with no database scope, for a task that is started and not awaited.
+ *
+ * A background task inherits the scope it was started in, and with it a connection that is
+ * committed and handed back as soon as the request ends -- or, worse, shared mid-transaction
+ * with the request. Anything fired off with `void` that touches the database goes through here
+ * so it opens its own.
+ */
+export const detached = <T>(fn: () => T): T => als.exit(fn)
+
+/**
+ * Start `fn` on its own once the request around it has committed, or now if there is none.
+ *
+ * For a job about a row this request has just written. Started straight away it looks for that
+ * row on another connection, where it does not exist yet: a Telegram bot that was connected and
+ * received nothing until the next restart. Nothing starts if the request fails.
+ */
+export function afterCommit(fn: () => unknown) {
+  const s = als.getStore()
+  const start = () => void detached(fn)
+  if (s && !s.conn.closed) s.conn.after.push(start)
+  else start()
+}
+
+/**
+ * `fn` inside a savepoint on the scope's own connection: an error in it undoes it and
+ * nothing before it, so a caller that catches the error carries on in a usable transaction.
+ */
+async function guarded<T>(s: Scope, fn: () => Promise<T>, yielding = false): Promise<T> {
+  const c = s.conn
+  const client = await clientOf(s)
+  await client.query('savepoint guarded')
+  // A yielding block lets `outside` commit underneath it; the savepoint then no longer exists
+  // and has nothing to release or roll back to.
+  const epoch = c.epoch
+  if (!yielding) c.blocks++
+  try {
+    const out = await fn()
+    if (c.epoch === epoch) await client.query('release savepoint guarded')
+    return out
+  } catch (e) {
+    if (c.epoch === epoch) await client.query('rollback to savepoint guarded').catch(() => {})
+    throw e
+  } finally {
+    if (!yielding) c.blocks--
+  }
+}
 
 /**
  * `?` to `$1..$n`, leaving anything inside a string literal or a comment alone.
@@ -202,7 +344,7 @@ const query = async <T extends pg.QueryResultRow>(sql: string, args: unknown[]) 
   const scope = als.getStore()
   const text = sqlOf(sql)
   const safe = denul(args)
-  return scope ? scope.client.query<T>(text, safe) : appPool().query<T>(text, safe)
+  return scope ? (await clientOf(scope)).query<T>(text, safe) : appPool().query<T>(text, safe)
 }
 
 /** One row, or undefined. */
@@ -228,47 +370,84 @@ export const insert = async (sql: string, ...args: unknown[]): Promise<number> =
 /**
  * Run several writes as one, rolling back if any of them throws.
  *
- * Inside an existing scope this joins that transaction rather than opening a second one —
- * Postgres has no nested BEGIN, and withWorkspace() has usually opened one already.
+ * Inside an existing scope this runs under a savepoint on that scope's connection -- Postgres
+ * has no nested BEGIN, and withWorkspace() has usually opened the transaction already. The
+ * block's writes are undone if it throws, which a bare pass-through never did.
  */
 export async function tx<T>(fn: () => Promise<T>): Promise<T> {
   const scope = als.getStore()
-  if (scope) return fn() // already inside withWorkspace/asSystem's transaction
+  if (scope) return guarded(scope, fn)
+  return runIn(await open('app'), fn)
+}
 
-  const client = await appPool().connect()
-  try {
-    await client.query('begin')
-    const out = await als.run({ client }, fn)
-    await client.query('commit')
-    return out
-  } catch (e) {
-    await client.query('rollback').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+/**
+ * Run `fn` so that an SQL error inside it cannot abort the transaction around it.
+ *
+ * In Postgres one failed statement poisons the whole transaction ("current transaction is
+ * aborted"), so catching the error is not enough: every later query in the request would
+ * fail too. A savepoint rolls back just this part. It runs on the request's own connection,
+ * because taking a second one from the pool while holding the first can deadlock under load.
+ * Outside a scope there is no transaction to protect, so `fn` just runs.
+ *
+ * `yielding` is for a block that may call `outside` (a model call, an embedding): the commit
+ * then ends the savepoint with everything else, and only what ran after it is unprotected.
+ */
+export async function savepoint<T>(fn: () => Promise<T>, opts: { yielding?: boolean } = {}): Promise<T> {
+  const scope = als.getStore()
+  return scope ? guarded(scope, fn, opts.yielding) : fn()
 }
 
 /** What a scope needs to know. A full Session satisfies it; a webhook builds one by hand. */
 export type ScopeInput = { workspaceId: number }
 
-/** Everything a request does, inside one transaction scoped to one workspace. */
+/**
+ * Everything a request does, inside one transaction scoped to one workspace.
+ *
+ * Called from inside a scope for the *same* workspace it joins that transaction under a
+ * savepoint rather than checking out a second connection: a request already holds one, and
+ * a pool of ten with every request waiting on an eleventh never recovers. The savepoint keeps
+ * the old guarantee that an error caught around the nested call leaves the caller's
+ * transaction usable; what changes is that the nested work now commits and rolls back with
+ * the outer one. A call made from a different flow while a joined block is running (two in
+ * parallel), or for another workspace, still gets a connection of its own.
+ */
 export async function withWorkspace<T>(scope: ScopeInput, fn: () => Promise<T>): Promise<T> {
-  const client = await appPool().connect()
-  try {
-    await client.query('begin')
-    // set_config takes parameters; `set local app.x = $1` is not valid syntax, and
-    // building that string by hand would be an injection site.
-    await client.query(`select set_config('app.workspace_id', $1, true)`, [String(scope.workspaceId)])
-    const out = await als.run({ client }, fn)
-    await client.query('commit')
-    return out
-  } catch (e) {
-    await client.query('rollback').catch(() => {})
-    throw e
-  } finally {
-    client.release()
+  const outer = als.getStore()
+  if (outer && !outer.conn.closed && outer.conn.kind === 'app' && outer.workspaceId === scope.workspaceId) {
+    if (outer.conn.holder === outer) {
+      const inner: Scope = { ...outer }
+      const c = outer.conn
+      c.holder = inner
+      try {
+        return await guarded(inner, () => als.run(inner, fn))
+      } finally {
+        c.holder = outer
+      }
+    }
   }
+  return runIn(await open('app', scope.workspaceId), fn)
+}
+
+/**
+ * Hand the connection back to the pool while `fn` runs, then take one again on the next query.
+ *
+ * For the slow thing a request waits on that needs no database: a model call, an embedding, a
+ * channel's HTTP send. Without it a pipeline holds its connection (and, via identify(), a
+ * per-customer advisory lock) for as long as the provider takes, which is up to a minute a
+ * round -- ten of those and nothing else gets a connection.
+ *
+ * The transaction so far is **committed** to do it, so use it only where what was written
+ * before is meant to stand whatever happens next. That is the point for an inbound message
+ * (it is filed before it is answered) and the reason it does nothing inside a joined block or
+ * savepoint, or anywhere there is no workspace scope: in those the caller is relying on the
+ * work being one transaction, so `fn` just runs holding the connection as before. `fn` may
+ * still query -- it checks a connection out again -- but it should not.
+ */
+export async function outside<T>(fn: () => Promise<T>): Promise<T> {
+  const s = als.getStore()
+  if (s && s.conn.kind === 'app' && s.workspaceId !== undefined && s.conn.blocks === 0 && s.conn.holder === s)
+    await finish(s.conn, true)
+  return fn()
 }
 
 /**
@@ -279,18 +458,7 @@ export async function withWorkspace<T>(scope: ScopeInput, fn: () => Promise<T>):
  * Nothing else may use it, and every call site says which case it is.
  */
 export async function asSystem<T>(fn: () => Promise<T>): Promise<T> {
-  const client = await ownerPool().connect()
-  try {
-    await client.query('begin')
-    const out = await als.run({ client }, fn)
-    await client.query('commit')
-    return out
-  } catch (e) {
-    await client.query('rollback').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  return runIn(await open('owner'), fn)
 }
 
 /**

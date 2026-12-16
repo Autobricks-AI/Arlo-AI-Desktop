@@ -6,7 +6,7 @@ machine.
 Point Arlo at your documents and your website. It answers customers on whatever channel
 they turned up on, cites the passage each answer came from, and hands the conversation to a
 person the moment it should. Everything it reads and everything it says is stored in a
-Postgres container on your hardware: nothing is uploaded, and the only thing that leaves is
+Postgres database on your hardware: nothing is uploaded, and the only thing that leaves is
 the question being asked of the model.
 
 ---
@@ -61,14 +61,105 @@ team is running on it, and takes the operations off you.
 | Several workspaces, with roles per workspace | – | ✓ |
 | Analytics, SSO, audit log | – | ✓ |
 | Your own Autobricks key | ✓ | ✓ |
+| Or a key from OpenAI, Anthropic, Google and others, or a model on your own computer | ✓ | – |
+| Set it up from Claude Code, Codex or Cursor, over MCP | ✓ | – |
 | Arlo's shared model, billed to us | – | ✓ |
 | Hosted: backups, and a WhatsApp session somebody else keeps alive | – | ✓ |
 | Files kept out of the database, so Postgres stays a database | on disk | in object storage |
-| Everything stored on your own machine, in a container you control | ✓ | – |
+| Installs like any other app on Windows and Mac, or runs with npm or Docker | ✓ | – |
+| Everything stored on your own machine | ✓ | – |
 
 ---
 
 ## Install
+
+Three ways, and they are the same Arlo. **The app** is for a laptop: download it, open it, done.
+**npm** is for a laptop that has Node: two commands, no Docker. **Docker** is for a machine that
+stays on, such as a server or a NAS.
+
+### The app, for Windows and Mac
+
+| Your computer | Download |
+|---|---|
+| **Windows** 10 or 11 | [Arlo-Desktop-Setup.exe](https://github.com/Autobricks-AI/Arlo-AI-Desktop/releases/latest/download/Arlo-Desktop-Setup.exe) |
+| **Mac** with Apple silicon (M1 or later), macOS 13 or later | [Arlo-Desktop-mac-arm64.dmg](https://github.com/Autobricks-AI/Arlo-AI-Desktop/releases/latest/download/Arlo-Desktop-mac-arm64.dmg) |
+| **Mac** with an Intel chip, macOS 13 or later | [Arlo-Desktop-mac-x64.dmg](https://github.com/Autobricks-AI/Arlo-AI-Desktop/releases/latest/download/Arlo-Desktop-mac-x64.dmg) |
+
+Run it on Windows, or on a Mac open it and drag Arlo into Applications. No administrator, no
+Docker, nothing else to install. The first launch takes up to a minute while it sets up its
+database. Then sign in with `arlo` / `arlo`, and [change the password](#change-the-password-immediately).
+
+**Your computer will warn you the first time**, because the installer is not signed with a
+paid Microsoft or Apple certificate:
+
+- **Windows** says *Windows protected your PC*. Press **More info**, then **Run anyway**.
+- **Mac** says Apple could not verify it. Press **Done**, open **System Settings → Privacy &
+  Security**, scroll down, and press **Open Anyway** next to Arlo Desktop.
+
+Worth knowing once it is running:
+
+- **It answers customers only while your computer is on and awake.** Closing the window is
+  fine: Arlo carries on in the tray by the clock, or in the Dock on a Mac, until you choose
+  Quit. Under **Settings → Keep Arlo running** you can start it with the computer, and choose
+  whether closing the window stops it.
+- **Wherever this page says `.env`, the app has a settings file.** Open it with **Arlo →
+  Settings file**, change it, then **Arlo → Restart Arlo**.
+- **To update**, download the new version and install it over the old one. Your data stays.
+- **To back up**, quit Arlo and copy the `data` folder: **Arlo → Data folder** opens it. It
+  holds everything, the keys that decrypt it included. Uninstalling leaves it where it is, so
+  delete it yourself if you want it gone.
+- The app and a Docker install on the same computer are separate, each with its own data.
+  Whichever starts second takes the next address, such as `http://127.0.0.1:9006`.
+
+<details>
+<summary>Building the installer yourself</summary>
+
+With [Node](https://nodejs.org) 22.12 or later, on the kind of computer it is for:
+
+```bash
+npm ci
+npm ci --prefix desktop
+npm run build --prefix desktop    # the installer, in desktop/build/out
+npm run smoke --prefix desktop    # starts it, uses it, quits it, starts it again
+```
+
+A Mac also needs Apple's command line tools (`xcode-select --install`), and the first build
+compiles Postgres, which takes a few minutes. `.github/workflows/installers.yml` builds all
+three on GitHub.
+
+</details>
+
+### npm
+
+You need [Node](https://nodejs.org) 22.12 or later. Nothing else: no Docker, and no Postgres.
+
+```bash
+git clone <this repo> arlo-desktop
+cd arlo-desktop
+
+npm install
+npm start
+```
+
+It opens your browser when it is ready. Sign in with `arlo` / `arlo`, and
+[change the password](#change-the-password-immediately).
+
+The first `npm start` gets Postgres and builds the pages. On Windows that is a download and takes
+about a minute. A Mac or Linux compiles Postgres, which takes a few minutes and needs a compiler:
+`xcode-select --install` on a Mac, `sudo apt install build-essential bison flex curl git bzip2` on
+Debian or Ubuntu. After that it starts in a few seconds.
+
+- **It runs for as long as the terminal is open.** Ctrl+C stops it, and so does closing the window.
+  On Linux, `npm run background` runs it without one, restarts it if it crashes and starts it with
+  the computer. `npm run background -- off` undoes that. On Windows and a Mac, the app does this.
+- **Not as root**, which its database refuses. On a new server, `adduser arlo` and use that account.
+- **Wherever this page says `.env`, look in the settings file instead.** `npm start` prints the
+  folder it is in. Change it, then stop Arlo and `npm start` again.
+- **To update**, run `git pull`, `npm install` and `npm start`, or `npm run background` again.
+- **It shares its data with the app above**, so you can move from one to the other. Only one of
+  them runs at a time. Backing up is the same: stop it and copy that folder.
+
+### Docker
 
 You need [Docker](https://docs.docker.com/get-docker/). Nothing else: no Node, no
 Postgres, no `npm install`.
@@ -180,13 +271,29 @@ page until you change it, in **Settings → General**, where you can change the 
 ### Add a model
 
 Arlo runs without one: every question just goes to a person, unanswered rather than
-invented. To have it answer, paste an [Autobricks](https://autobricks.ai) API key into
-**Settings → Model provider**. It is saved encrypted in the database and written back to
-your `.env`, so it survives `docker compose down -v`.
+invented. To have it answer, open **Settings → Model providers**, switch one on and paste its
+API key. The key is tried before it is saved, and kept encrypted in the database.
 
-Autobricks is the only provider this build talks to. Another one means editing
-`src/server/llm.ts`: there is one endpoint constant and one model default, and that is the
-whole of it.
+| Provider | What you get |
+|---|---|
+| [Autobricks](https://autobricks.ai) | the standard one: models from several makers on one key |
+| OpenAI, Anthropic, Google Gemini, Mistral, DeepSeek, xAI, Groq | their own models, billed by them |
+| OpenRouter | hundreds of models on one key |
+| Other | any server that copies OpenAI's API, such as [Ollama](https://ollama.com) or LM Studio |
+
+Connect as many as you like. **Default model**, at the top of the same page, is what every
+chatbot runs on; a chatbot can also be given a model of its own on its page. The first
+provider you connect becomes the default, and connecting another does not change it.
+
+The Autobricks key is also written back to your `.env`, so it survives
+`docker compose down -v`. The others live in the database only.
+
+For a model on your own computer, choose **Other** and give its address, for example
+`http://localhost:11434/v1` for Ollama. Under Docker that is
+`http://host.docker.internal:11434/v1`, because `localhost` there means the container.
+
+Run the largest one your computer manages. Very small models answer simple questions, but
+miss things a bigger one would not, such as a customer asking for a person.
 
 ### Semantic search, optionally
 
@@ -213,6 +320,10 @@ place another provider can be pointed at: see `src/server/embed.ts` for why.
 ---
 
 ## When the first boot does not work
+
+In the app, **Arlo → Log** is the place to look, and so is the button on the message it shows.
+With `npm start`, the terminal says what went wrong. Either way `postgres.log`, in the data
+folder, has the database's side of it. The rest of this section is about Docker.
 
 Almost everything that goes wrong here goes wrong once, on the first `docker compose up -d`,
 and says so somewhere you were not looking.
@@ -266,24 +377,73 @@ version.
 
 ---
 
+## Set it up with a coding agent
+
+Arlo runs an [MCP](https://modelcontextprotocol.io) server of its own, so
+Claude Code, Codex, Cursor and the rest can do the configuring: read your website and
+documents in, write the chatbot, put it on a channel, and test what it says.
+
+**Claude Code:** with Arlo running, open <http://127.0.0.1:9005/mcp> in a browser on the same
+machine, sign in with your Arlo username and password, and press **Connect**. The app does the
+rest; in Docker, where it cannot reach your Claude Code, the page gives you two lines to paste
+into a terminal. Then open a new session, or press **Reload servers** in the Claude app's Code
+tab. It lasts thirty days, and opening the page again renews it. **Settings → Coding agents**
+has the same button. "Add custom connector" in the Claude app will not take this address: that
+only accepts `https://`.
+
+**Anything else** takes the address by itself, `http://127.0.0.1:9005/mcp`, and opens a browser
+for you to sign in and press **Allow**. For Codex:
+
+```bash
+codex mcp add arlo --url http://127.0.0.1:9005/mcp
+```
+
+Then ask it to *set up Arlo for my business*, or in Claude Code run `/mcp__arlo__setup`.
+
+It can change anything that is configuration, and switch a chatbot live once you say so. It
+cannot read your customers' conversations or contacts, change your password, or remove a
+channel. The one thing it sees of a customer is the name of somebody waiting to be let in to
+a Telegram bot. **Settings → Coding agents** lists what is signed in and disconnects it; changing
+your password disconnects all of them. The server is on your machine, but your agent is not:
+what it reads here, such as your documents, goes to whichever model it runs on.
+
+Already running Arlo in Docker? `git pull && docker compose up -d --build` adds it.
+
+---
+
 ## Connecting a channel
 
 **Connectors** is where a customer gets a way in.
 
 | Channel | What it needs |
 |---|---|
-| **Web chat** | Nothing. Name a site, copy the `<script>` tag, paste it into your page |
-| **Telegram** | A bot token from [@BotFather](https://t.me/botfather), and a `PUBLIC_URL` Telegram can reach |
+| **Web chat** | Nothing to try it. An address your visitors can reach to use it, as below |
+| **Telegram** | A bot token from [@BotFather](https://t.me/botfather). Arlo fetches its messages, so it needs no address |
 | **WhatsApp** | A phone to scan a QR code |
 | **Gmail / Outlook** | An OAuth app of your own: `GOOGLE_CLIENT_ID` / `OUTLOOK_CLIENT_ID` and their secrets in `.env` |
 
-The web widget is the one that works with no third-party account, so it is the one to try
-first. Allow lists start **empty** on Telegram and WhatsApp: a linked number answers nobody
-until you pick who it may talk to. WhatsApp's is per *chat*, because that socket can see the
-owner's private conversations.
+To try a chatbot before connecting anything, talk to it in the **Playground**.
 
-`PUBLIC_URL` must be the address a browser actually types. The widget snippet, Telegram
-webhook addresses and OAuth redirects are all built from it.
+Web chat is a `<script>` tag for your site. Until Arlo has an address of its own, the tag points
+at this computer, so it only works in a browser here. For your visitors, it needs an address
+on the internet: a tunnel to this computer, or a server ([docs/DEPLOY.md](docs/DEPLOY.md)).
+Change the `arlo` password first, because that address opens the sign-in page too, unless you
+let only `/api/widget.js`, `/api/chat` and `/api/resource/` through. Then set it under
+**Settings → Address** and copy the tag again. The chat button shows on your site only while
+Arlo is running.
+
+Telegram's allow list starts **empty**: a bot answers nobody until you pick who it may talk
+to. WhatsApp has no such list. Every chat on the number comes into the inbox, the owner's
+private ones included, and a live chatbot on that number answers all of them except groups and
+channels, which it only reads. So link a number that is kept for the business.
+
+Messages sent while Arlo was closed, or the computer asleep, come in when it is next open. The
+chatbot replies to the chats where the last one is less than three hours old, and leaves the
+rest to you. Change the three hours on the chatbot, under **Behaviour and guardrails**.
+
+**Settings → Address** must be what a browser actually types. Links in replies, the chat tag,
+mailbox sign-in, coding agents and Telegram webhooks are all built from it, and change with it
+at once. `PUBLIC_URL` in the settings file does the same for as long as that box is blank.
 
 ---
 
@@ -294,20 +454,21 @@ Nothing here requires an API key to work:
 | Missing | What happens |
 |---|---|
 | `EMBEDDINGS_URL` / `EMBEDDINGS_KEY` | retrieval falls back to Postgres full-text search |
-| An Autobricks key | questions go straight to a person, unanswered rather than invented |
+| A model provider | questions go straight to a person, unanswered rather than invented |
 | both | the product still runs, and the whole test suite exercises this path |
 
 ---
 
 ## Running it somewhere other than your own machine
 
-Compose is the supported way to run this and the image is what it runs, so putting it on a
-VPS or a NAS is the same two commands: what changes is everything in front of it. The port
-publishes to `127.0.0.1` deliberately, and there is one account and one password, so a
+Putting this on a VPS or a NAS is the same install: Docker, or `npm run background` on Linux.
+Either keeps it running day and night and brings it back after a restart. What changes is
+everything in front of it, and the address you give it under **Settings → Address**. The port
+listens on `127.0.0.1` deliberately, and there is one account and one password, so a
 reverse proxy there is not only for TLS.
 
-[docs/DEPLOY.md](docs/DEPLOY.md) covers that: the proxy, the headers it has to pass,
-`PUBLIC_URL`, and what to back up.
+[docs/DEPLOY.md](docs/DEPLOY.md) covers that: staying up, the proxy, the headers it has to pass,
+the address, and what to back up.
 
 ---
 

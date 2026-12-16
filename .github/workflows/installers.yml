@@ -1,0 +1,65 @@
+# Builds the installers people download: Windows, and a Mac one for each kind of chip.
+#
+# By hand from the Actions tab, to get the files without publishing anything. Or push a tag
+# like app-v1.0.0, matching the version in desktop/package.json, and the files are also put on
+# a draft release, which is public only once somebody has looked at it and pressed Publish.
+#
+# Each installer is tested on the system it is for before it is kept: desktop/smoke.mjs starts
+# the app, uses it, quits it and starts it again, and then does the same with `npm start`.
+name: Installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['app-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm ci --prefix desktop
+      - run: npm run build --prefix desktop
+        # All optional. Without them the installers work and warn on first open: see the README.
+        env:
+          CSC_LINK: ${{ secrets[runner.os == 'macOS' && 'MAC_CERTIFICATE' || 'WINDOWS_CERTIFICATE'] }}
+          CSC_KEY_PASSWORD: ${{ secrets[runner.os == 'macOS' && 'MAC_CERTIFICATE_PASSWORD' || 'WINDOWS_CERTIFICATE_PASSWORD'] }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      - run: npm run smoke --prefix desktop
+      - run: npm run smoke --prefix desktop -- start
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.os }}
+          path: |
+            desktop/build/out/*.exe
+            desktop/build/out/*.dmg
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --draft --title "Arlo Desktop ${GITHUB_REF_NAME#app-v}" ./*.exe ./*.dmg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

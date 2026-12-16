@@ -497,3 +497,98 @@ test('another workspace cannot open this bot', async () => {
   await assert.rejects(() => tg.setOpen(other, bot.id, true), /No such bot/)
   assert.equal((await tg.get(ws, bot.id)).open, false, 'and it is still closed')
 })
+
+/**
+ * The polling loop itself, against a Telegram that hands back whatever has not been confirmed.
+ *
+ * Confirming is asking for the next number, so a loop that asks past a message it could not
+ * file has thrown it away.
+ */
+test('polling starts by itself, asks again for what it could not file, and minds how late it is', async () => {
+  const bots = await import('../src/server/bot.ts')
+  const { run, withWorkspace } = await import('../src/server/db.ts')
+  await throttle.reset()
+  const now = Math.floor(Date.now() / 1000)
+  const says = (update_id, chat, text, minutesAgo = 0) => ({
+    update_id,
+    message: { message_id: update_id, date: now - minutesAgo * 60, chat: { id: chat }, from: { id: chat, first_name: 'Ada' }, text },
+  })
+  const waiting = [says(1, 51, 'first'), says(2, 52, 'old question', 900), says(3, 52, 'hello?', 1), says(4, 53, 'ancient', 900), says(5, 54, 'trips once'), says(6, 51, 'last')]
+  const asked = []
+  const stub = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.includes('chat/completions'))
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ reply: 'Yes.', confidence: 0.9, handoff: false, handoff_reason: null, used_example: null, traits: [] }) } }] }), { headers: { 'content-type': 'application/json' } })
+    if (!u.endsWith('/getUpdates')) return stub(url, init)
+    const { offset = 0 } = JSON.parse(init.body)
+    asked.push(offset)
+    const result = waiting.filter((w) => w.update_id >= offset)
+    if (!result.length) await new Promise((r) => setTimeout(r, 50))
+    return new Response(JSON.stringify({ ok: true, result }), { headers: { 'content-type': 'application/json' } })
+  }
+  const until = async (what, yes) => {
+    for (let i = 0; i < 400; i++) {
+      if (await yes()) return
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    assert.fail(`never happened: ${what}`)
+  }
+  const quiet = console.error
+  console.error = () => {}
+  Object.assign(process.env, { POLL_SECONDS: '60', TELEGRAM_POLLING: '1', AUTOBRICKS_API_KEY: 'test-key' })
+  // What Postgres says while it is restarting, for one message.
+  await run(`CREATE FUNCTION trip() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.body = 'trips once' THEN RAISE 'restarting' USING ERRCODE = '57P01'; END IF; RETURN NEW; END $$`)
+  await run(`CREATE TRIGGER trip BEFORE INSERT ON messages FOR EACH ROW EXECUTE FUNCTION trip()`)
+  let polled
+  try {
+    // Inside a request, where the bot is not saved until the request is over.
+    await withWorkspace({ workspaceId: ws }, async () => {
+      polled = await tg.add(ws, { label: 'Polled', token: '555:POLL', base: 'http://localhost' })
+      await tg.setOpen(ws, polled.id, true)
+      await bots.create(ws, { name: 'Polly', mode: 'live', connections: [{ channel: 'telegram', connection_ref: polled.id }] })
+    })
+    const thread = (chat) => convo.find(ws, 'telegram', `${polled.id}:${chat}`)
+    const bodies = async (chat) => {
+      const t = await thread(chat)
+      return t ? (await convo.messages(ws, t.id)).map((m) => `${m.direction} ${m.body}`) : []
+    }
+
+    await until('the bad one is reached', () => asked.includes(0) && one(`SELECT 1 FROM telegram_bots WHERE id = ? AND poll_offset = 4`, polled.id))
+    assert.deepEqual(await bodies(51), ['in first', 'out Yes.'], 'nothing after the one that failed is taken yet')
+    await run(`DROP TRIGGER trip ON messages`)
+    await until('the rest came', async () => (await bodies(51)).length === 4)
+    assert.ok(asked.includes(5), 'asked again from the one that failed')
+    assert.deepEqual(await bodies(54), ['in trips once', 'out Yes.'])
+
+    // One chat with an old message and a new one is recent. One with only an old one is not.
+    await until('the recent chat is answered', async () => (await bodies(52)).length === 3)
+    assert.deepEqual(await bodies(52), ['in old question', 'in hello?', 'out Yes.'])
+    assert.deepEqual(await bodies(53), ['in ancient'])
+    assert.equal((await thread(53)).status, 'human')
+  } finally {
+    await tg.stopPolling(polled?.id)
+    // The loop notices between two polls, and must not outlive the stub.
+    await new Promise((r) => setTimeout(r, 200))
+    console.error = quiet
+    globalThis.fetch = stub
+    Object.assign(process.env, { POLL_SECONDS: '0', TELEGRAM_POLLING: '', AUTOBRICKS_API_KEY: '' })
+  }
+})
+
+test('a Telegram that cannot be reached is said so, with the reason', async () => {
+  const stub = globalThis.fetch
+  // What Node throws: the useful part is one level down.
+  globalThis.fetch = async () => {
+    throw new TypeError('fetch failed', { cause: Object.assign(new AggregateError([]), { code: 'ETIMEDOUT' }) })
+  }
+  try {
+    await assert.rejects(tg.add(ws, { token: '1:secret', base: 'http://127.0.0.1:9005' }), (e) => {
+      assert.match(e.message, /Could not reach Telegram \(ETIMEDOUT\)/)
+      assert.doesNotMatch(e.message, /secret/)
+      return true
+    })
+  } finally {
+    globalThis.fetch = stub
+  }
+})

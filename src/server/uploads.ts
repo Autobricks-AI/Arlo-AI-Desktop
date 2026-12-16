@@ -28,7 +28,7 @@ import { promisify } from 'node:util'
 // worker is holding. Same options, same errors — only the thread differs.
 const gzipP = promisify(gzip)
 const gunzipP = promisify(gunzip)
-import { all, asSystem, insert, one, run, withWorkspace } from './db.ts'
+import { afterCommit, all, asSystem, detached, insert, one, run, withWorkspace } from './db.ts'
 import { addUpload, kindOf, unreadable } from './kb.ts'
 import { ownsSingletons, singleton } from './singleton.ts'
 import { MAX_UPLOAD_MB } from '../types.ts'
@@ -171,8 +171,10 @@ export async function queue(
    * A failure to hand off is not a failure to accept: the row is queued and the poller's
    * sweep picks it up. Losing the instant start is a slower upload, not a lost one.
    */
-  void begin(id, workspaceId).catch((e) =>
-    console.error('[uploads] could not start reading', id, e instanceof Error ? e.message : e),
+  afterCommit(() =>
+    begin(id, workspaceId).catch((e) =>
+      console.error('[uploads] could not start reading', id, e instanceof Error ? e.message : e),
+    ),
   )
 
   return (await get(workspaceId, id))!
@@ -220,7 +222,7 @@ const beginImpl = async (uploadId: number, workspaceId: number) => {
   if (!claimed) return { started: false }
 
   // Not awaited: this returns to the caller over IPC while the reading carries on here.
-  void runJob(uploadId, workspaceId)
+  void detached(() => runJob(uploadId, workspaceId))
   return { started: true }
 }
 
@@ -263,8 +265,8 @@ async function runJob(uploadId: number, workspaceId: number) {
      * work: a page that fails to record its progress must not fail the upload.
      */
     const onPage = (done: number, total: number) => {
-      void scope(() =>
-        run(`UPDATE uploads SET pages_done = ?, pages_total = ? WHERE id = ?`, done, total, uploadId),
+      void detached(() =>
+        scope(() => run(`UPDATE uploads SET pages_done = ?, pages_total = ? WHERE id = ?`, done, total, uploadId)),
       ).catch(() => {})
     }
 

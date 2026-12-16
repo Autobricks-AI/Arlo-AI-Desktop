@@ -39,6 +39,8 @@ globalThis.fetch = async (url) => {
 
   const page = SITE[href]
   if (!page) return new Response('gone', { status: 404 })
+  if (page.status) return new Response('', { status: page.status })
+  if (page.down) throw new TypeError('fetch failed')
   const links = (page.links ?? []).map((l) => `<a href="${l}">x</a>`).join('')
   return new Response(`<html><head><title>${page.title}</title></head><body><p>${page.body}</p>${links}</body></html>`, {
     status: 200,
@@ -194,6 +196,32 @@ test('a truncated crawl never prunes, because unseen is not the same as gone', a
   // Silently shrinking the knowledge base because the cap changed would be the worst
   // possible reading of "crawl again".
   assert.equal((await pagesOf(again.id)).length, 3)
+})
+
+test('a page that did not load this time is not a page that is gone', async () => {
+  const at = (p) => `http://example.test/blip${p}`
+  const whole = () => ({
+    [at('')]: { title: 'Blip', body: 'The front page.', links: ['/blip/hub', '/blip/old'] },
+    [at('/hub')]: { title: 'Hub', body: 'Where the guides are.', links: ['/blip/guide'] },
+    [at('/guide')]: { title: 'Guide', body: 'Only the hub links here.', links: [] },
+    [at('/old')]: { title: 'Old', body: 'Soon to be removed.', links: [] },
+  })
+  const read = async (site) => {
+    SITE = site
+    const { id } = await sites.queue(ws, base, at(''), { follow: true, maxPages: 10 })
+    await settle(id)
+    return (await pagesOf(id)).map((p) => p.title).sort()
+  }
+  assert.deepEqual(await read(whole()), ['Blip', 'Guide', 'Hub', 'Old'])
+
+  // The hub times out or its server is down, so the guide behind it is never seen either.
+  for (const trouble of [{ status: 503 }, { status: 429 }, { down: true }])
+    assert.deepEqual(await read({ ...whole(), [at('/hub')]: trouble }), ['Blip', 'Guide', 'Hub', 'Old'])
+
+  // It loads but says nothing, which is kept too. One the site says is gone still goes.
+  const { [at('/old')]: _, ...without } = whole()
+  without[at('/hub')] = { title: 'Hub', body: '', links: ['/blip/guide'] }
+  assert.deepEqual(await read(without), ['Blip', 'Guide', 'Hub'])
 })
 
 test('a page that would not load is named, not just counted', async () => {

@@ -15,7 +15,7 @@
  * The browser then polls the row. That is the whole progress mechanism: the crawler writes
  * `pages_done` as it goes and the page reads it.
  */
-import { all, asSystem, insert, one, run, withWorkspace } from './db.ts'
+import { afterCommit, all, asSystem, detached, insert, one, run, withWorkspace } from './db.ts'
 import { crawl } from './scrape.ts'
 import { assertReachable } from './net.ts'
 import { store } from './kb.ts'
@@ -151,8 +151,10 @@ export async function queue(
    * A failure to hand off is not a failure to accept: the row is queued and the poller's
    * sweep will pick it up. Losing the instant start is a slower crawl, not a lost one.
    */
-  void begin(siteId, workspaceId).catch((e) =>
-    console.error('[sites] could not start crawl', siteId, e instanceof Error ? e.message : e),
+  afterCommit(() =>
+    begin(siteId, workspaceId).catch((e) =>
+      console.error('[sites] could not start crawl', siteId, e instanceof Error ? e.message : e),
+    ),
   )
 
   return (await get(workspaceId, siteId))!
@@ -184,7 +186,7 @@ const beginImpl = async (siteId: number, workspaceId: number) => {
   if (!claimed) return { started: false }
 
   // Not awaited: this returns to the caller over IPC while the crawl carries on here.
-  void runCrawl(siteId, workspaceId)
+  void detached(() => runCrawl(siteId, workspaceId))
   return { started: true }
 }
 
@@ -209,7 +211,7 @@ async function runCrawl(siteId: number, workspaceId: number) {
   const seen = new Set<number>()
 
   try {
-    const { failed, truncated } = await crawl(site.root_url, {
+    const { failed, truncated, unsure } = await crawl(site.root_url, {
       maxPages: site.follow ? site.max_pages : 1,
       onPage: async (page) => {
         await scope(async () => {
@@ -240,13 +242,19 @@ async function runCrawl(siteId: number, workspaceId: number) {
        * pages we did not see are almost certainly beyond the limit rather than deleted
        * from the site — and removing them would quietly shrink the knowledge base every
        * time somebody crawled a site bigger than their cap.
+       *
+       * Nor when a page timed out or its server was down. That page is not gone, and neither is
+       * anything only reachable through it, so this time nothing is removed and the next read
+       * decides. A page that answered without usable text keeps what was read from it before.
        */
-      if (!truncated && seen.size) {
+      if (!truncated && !unsure && seen.size) {
         await run(
-          `DELETE FROM documents WHERE workspace_id = ? AND site_id = ? AND NOT (id = ANY(?::int[]))`,
+          `DELETE FROM documents WHERE workspace_id = ? AND site_id = ? AND NOT (id = ANY(?::int[]))
+              AND NOT (uri = ANY(?::text[]))`,
           workspaceId,
           siteId,
           [...seen],
+          failed.filter((f) => !f.gone).map((f) => f.url),
         )
       }
 

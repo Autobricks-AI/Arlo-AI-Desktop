@@ -13,7 +13,7 @@ import { Modal } from './Modal'
  * Order is deliberate. The warning is first because it is the decision, and the reassurance
  * is second because it is what somebody reads last before choosing.
  *
- * `takes` is per connector rather than one generic sentence: a mailbox is not a widget, and
+ * `takes` is per connector rather than one generic sentence: a mailbox is not a bot, and
  * "its conversations" is vague in a way that "the emails in this mailbox" is not.
  */
 export function ConfirmRemove({

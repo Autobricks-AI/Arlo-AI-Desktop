@@ -56,8 +56,8 @@ test('the account it made has a workspace, seeded and usable', async () => {
   // The session row signIn wrote is the proof the workspace exists and is joined.
   const row = await one(`SELECT workspace_id FROM sessions ORDER BY expires_at DESC LIMIT 1`)
   assert.ok(row.workspace_id > 0)
-  const widgets = await one(`SELECT count(*)::int AS n FROM web_widgets WHERE workspace_id = ?`, row.workspace_id)
-  assert.ok(Number(widgets.n) > 0, 'a workspace is not just a row — createWorkspace seeds it')
+  const bases = await one(`SELECT count(*)::int AS n FROM knowledge_bases WHERE workspace_id = ?`, row.workspace_id)
+  assert.ok(Number(bases.n) > 0, 'a workspace is not just a row — createWorkspace seeds it')
 })
 
 test('a wrong password is refused, and says nothing about which half was wrong', async () => {
@@ -96,6 +96,11 @@ test('changing the password requires the current one, and ends other sessions', 
 
   await assert.rejects(() => attempt(DEFAULT_USER, DEFAULT_PASSWORD), /Wrong username or password/)
   await attempt(DEFAULT_USER, 'a-better-one')
+  const mine = (await attempt(DEFAULT_USER, 'a-better-one')).token
+
+  // The page that changed it stays signed in, which is what it says will happen.
+  await auth.changeCredentials(user.id, 'a-better-one', { password: 'a-better-one' }, mine)
+  assert.deepEqual(await all(`SELECT token FROM sessions WHERE user_id = ?`, user.id), [{ token: mine }])
 })
 
 test('the username can change, and the old one stops working', async () => {

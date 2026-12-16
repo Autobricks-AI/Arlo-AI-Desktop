@@ -106,7 +106,7 @@ export const CONTACT_FIELDS = {
 /**
  * The connection half of a channel reference.
  *
- * Every channel writes `<connection>:<thread>` — the widget id, the Telegram bot id, the
+ * Every channel writes `<connection>:<thread>` — the Telegram bot id, the
  * WhatsApp account, the mailbox — and both halves of the app need to read it: the router,
  * to decide which bot answers, and the inbox, to label which number a message arrived on.
  *
@@ -973,7 +973,9 @@ export const endsConversation = (text: string | null | undefined) => {
     .replace(/['’]/g, '')
     // Emoji and punctuation carry no question, so they are stripped rather than counted. A
     // reply that was only a thumbs-up therefore comes through as empty, which is an ending.
-    .replace(/[^a-z\s]/gu, ' ')
+    // Letters of every alphabet and digits stay: a question in Chinese, or an order number on
+    // its own, is something to answer, and stripping either would read it as a goodbye.
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .split(/\s+/)
     .filter(Boolean)
   // Nothing left to answer: an emoji, a sticker caption, a blank.

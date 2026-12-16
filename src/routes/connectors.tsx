@@ -1,32 +1,25 @@
 import { useState } from 'react'
 import { Link, createFileRoute, useRouter } from '@tanstack/react-router'
 import { createServerFn, useServerFn } from '@tanstack/react-start'
-import { providerSettings, requireSession } from '../server/auth'
+import { publicBase } from '../server/address'
+import { requireSession } from '../server/auth'
 import * as email from '../server/channels/email'
 import * as telegram from '../server/channels/telegram'
-import * as whatsapp from '../server/channels/whatsapp'
 import * as web from '../server/channels/web'
+import * as whatsapp from '../server/channels/whatsapp'
 import { stats } from '../server/channels'
 import { taken } from '../server/bot'
 import { available as modelAvailable, catalogue as modelCatalogue } from '../server/llm'
 import { CONNECTORS, EMAIL_IDS } from '../types'
 import type { ConnectorId, EmailId } from '../types'
 import { ChannelIcon } from '../components/ChannelIcon'
+import { CopyButton } from '../components/CopyButton'
 import { MailboxModal } from '../components/MailboxModal'
 import { TelegramConfig } from '../components/TelegramConfig'
 import { TelegramModal } from '../components/TelegramModal'
-import { WebWidgetModal } from '../components/WebWidgetModal'
 import { ConfirmRemove } from '../components/ConfirmRemove'
+import { WebWidgetModal } from '../components/WebWidgetModal'
 import { WhatsAppModal } from '../components/WhatsAppModal'
-
-/**
- * The address this instance is reachable at, which webhooks, OAuth redirects and the
- * widget snippet all need.
- *
- * The loopback fallback is only right for a laptop. Set PUBLIC_URL to whatever the outside
- * world types — behind a proxy, that is never what this process sees.
- */
-const publicBase = () => (process.env.PUBLIC_URL || 'http://127.0.0.1:9005').replace(/\/+$/, '')
 
 const load = createServerFn({ method: 'GET' }).handler(async () => {
   const s = await requireSession()
@@ -222,7 +215,7 @@ function Connectors() {
           <small>Model</small>
           {d.model ? 'Answering' : 'No model'}
           <span className="cap">
-            {d.model ?? 'Add your Autobricks key in Settings, or every question goes to a person'}
+            {d.model ?? 'Connect a model provider in Settings, or every question goes to a person'}
           </span>
         </div>
       </div>
@@ -395,9 +388,9 @@ function WebWidgets({ data, statOf }: { data: Data; statOf: StatOf }) {
               </p>
             </div>
             <div className="acctactions">
-              <button className="ghost" onClick={() => navigator.clipboard?.writeText(snippet)}>
+              <CopyButton className="ghost" text={snippet}>
                 Copy tag
-              </button>
+              </CopyButton>
               <button className="danger" disabled={!!busy} onClick={() => setRemoving(w)}>
                 {busy === w.id ? 'Removing…' : 'Remove'}
               </button>
@@ -412,6 +405,13 @@ function WebWidgets({ data, statOf }: { data: Data; statOf: StatOf }) {
           {data.widgets.length ? 'Every site files into the same inbox.' : 'One tag, no build step on your site.'}
         </span>
       </div>
+
+      {/^http:\/\/(127\.0\.0\.1|localhost)\b/.test(data.base) && (
+        <p className="note" style={{ marginBottom: 0 }}>
+          For now the tag only works in a browser on this computer, which is enough to try it. Visitors to your site
+          need Arlo at an address they can reach, set in <Link to="/settings">Settings</Link>, and left running.
+        </p>
+      )}
 
       {err && (
         <p className="err" style={{ marginBottom: 0 }}>

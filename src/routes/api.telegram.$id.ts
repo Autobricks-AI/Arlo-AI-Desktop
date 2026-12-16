@@ -1,13 +1,14 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { handle } from '../server/channels/telegram'
+import { failed } from '../server/webhook'
 
 /**
  * One bot's webhook.
  *
- * Always answers 200, whatever happened. Telegram retries anything that is not a 2xx, so
- * a 500 on a message we could not process becomes a delivery loop that repeats the same
- * failure every few seconds — and the one thing worse than dropping a message is dropping
- * it forever, loudly, in a way that also delays every message behind it.
+ * Answers 200 to a message we could not process, and 503 to a failure that is ours and
+ * temporary. Telegram retries anything that is not a 2xx, so a 500 on a message that can never
+ * be processed is a delivery loop that delays every message behind it, and a 200 on one we
+ * could not file *yet* loses it for good. webhook.ts tells the two apart.
  *
  * What actually went wrong is in the response body and the logs, where a person can read
  * it, rather than in a status code only Telegram will see.
@@ -39,8 +40,7 @@ export const Route = createFileRoute('/api/telegram/$id')({
 
           return Response.json({ ok: true, ...result })
         } catch (e) {
-          console.error('[telegram] webhook failed:', e instanceof Error ? e.message : e)
-          return Response.json({ ok: true, error: 'handler failed' })
+          return failed('telegram', e)
         }
       },
     },

@@ -93,6 +93,11 @@ test('a message with anything to answer in it does not', () => {
     'what time do you open',
     'yo',
     'is the blue one in stock',
+    '退款需要多久？',
+    'где мой заказ',
+    'मेरा ऑर्डर कहाँ है',
+    '20418',
+    'ok 20418',
   ])
     assert.equal(endsConversation(asked), false, asked)
 })

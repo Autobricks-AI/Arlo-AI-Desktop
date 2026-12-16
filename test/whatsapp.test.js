@@ -61,6 +61,7 @@ test('a plain message is parsed', () => {
     jid: CUSTOMER,
     phone: CUSTOMER.split('@')[0],
     senderName: 'Ada',
+    senderJid: null,
     text: 'do you ship to Malaysia?',
     messageId: `whatsapp:${CUSTOMER}:A1`,
     media: null,
@@ -238,7 +239,7 @@ test('a dropped session does not let the tidy delete its conversations', async (
   /*
    * The other half of the same incident, and the reason `tidy()` no longer looks at WhatsApp
    * at all. Its inference is "not in the live list, therefore somebody removed it" — true of
-   * a widget or a bot, which are rows, and false of a number, whose record is a directory
+   * a mailbox or a bot, which are rows, and false of a number, whose record is a directory
    * that a 401 deletes without anybody asking.
    */
   const channels = await import('../src/server/channels/index.ts')
@@ -412,7 +413,7 @@ function fakeSocket(accountId) {
     sock: { sendMessage: async (jid, content) => (outbox.push({ jid, content }), { key: { id: 'wamid.TEST' } }) },
     gen: globalThis.__arloWaGen,
     qr: null, status: 'online', error: null,
-    last_seen: null, last_drop: null, attempts: 0, starting: null, retry: null,
+    last_seen: null, last_drop: null, attempts: 0, starting: null, retry: null, late: new Set(), lateTimer: null,
   })
   return outbox
 }
@@ -821,4 +822,231 @@ test('imported threads are ordered by when they were last spoken in, not when th
     .filter((t) => [MARCH, JUNE, AUGUST].some((jid) => t.channel_ref.endsWith(jid)))
     .map((t) => t.channel_ref.split(':').pop())
   assert.deepEqual(order, [AUGUST, JUNE, MARCH], 'newest conversation first')
+})
+
+// ---------------------------------------------------------------- groups, and who is who
+
+const GROUP = '120363000000000001@g.us'
+const BEN = '100000000000001@lid'
+const CLEO = '100000000000002@lid'
+const inGroup = (from, text, id, extra = {}) => ({
+  key: { remoteJid: GROUP, id, fromMe: false, participant: from, ...extra },
+  message: { conversation: text },
+})
+const threadOf = (jid) => convo.find(ws, 'whatsapp', `${ACCOUNT}:${jid}`)
+const contactOf = async (jid) => {
+  const { get } = await import('../src/server/customers.ts')
+  return get(ws, (await threadOf(jid)).customer_id)
+}
+
+test('a group message says who wrote it, live or from history', () => {
+  const live = wa.parse({ ...inGroup(BEN, 'hi', 'G0', { participantAlt: '6581110001@s.whatsapp.net' }), pushName: 'Ben' })
+  assert.deepEqual([live.jid, live.senderJid, live.phone, live.senderName], [GROUP, BEN, '6581110001', 'Ben'])
+
+  // History puts the sender beside the key instead of inside it.
+  const old = wa.parse({ key: { remoteJid: GROUP, id: 'G0' }, participant: CLEO, message: { conversation: 'hi' } })
+  assert.equal(old.senderJid, CLEO)
+  assert.equal(old.phone, null, 'and a privacy id is still not a number')
+
+  assert.equal(wa.parse(message(CUSTOMER, 'hi')).senderJid, null, 'nowhere else does it need saying')
+})
+
+test('a group is filed as the group, not as whoever spoke first', async () => {
+  await wa.learn(ACCOUNT, [{ id: GROUP, subject: 'Launch crew', participants: [{ id: BEN, phoneNumber: '6581110001@s.whatsapp.net' }] }])
+  await wa.handle(ACCOUNT, { ...inGroup(BEN, 'morning all', 'G1'), pushName: 'Ben' })
+  await wa.handle(ACCOUNT, { ...inGroup(CLEO, 'hello', 'G2'), pushName: 'Cleo' })
+  await wa.handle(ACCOUNT, { key: { remoteJid: GROUP, id: 'G3', fromMe: true, participant: '9@lid' }, pushName: 'Me', message: { conversation: 'on it' } })
+
+  const thread = await threadOf(GROUP)
+  assert.deepEqual([thread.is_group, thread.group_subject], [true, 'Launch crew'])
+  const contact = await contactOf(GROUP)
+  assert.deepEqual([contact.name, contact.phone], ['Launch crew', null])
+
+  const said = await convo.messages(ws, thread.id)
+  assert.deepEqual(
+    said.map((m) => [m.body, m.direction, m.sender_jid, m.sender_name]),
+    [
+      ['morning all', 'in', BEN, 'Ben'],
+      ['hello', 'in', CLEO, 'Cleo'],
+      ['on it', 'out', '9@lid', null],
+    ],
+  )
+})
+
+test('no chatbot answers in a group, however it is asked to', async () => {
+  const bots = await import('../src/server/bot.ts')
+  const { handBack } = await import('../src/server/agent.ts')
+  // Live and on this number, so anybody writing on their own would be answered.
+  await bots.save(ws, (await bots.routeTo(ws, 'whatsapp', ACCOUNT)).id, { mode: 'live' })
+
+  await wa.handle(ACCOUNT, { ...inGroup(BEN, 'what are your opening hours?', 'G4'), pushName: 'Ben' })
+  const thread = await threadOf(GROUP)
+  assert.ok(!(await convo.messages(ws, thread.id)).some((m) => m.speaker === 'bot'))
+  assert.equal(thread.status, 'bot', 'and it is not left waiting on a person either')
+  await assert.rejects(handBack(ws, thread.id, { here: true }), /group/)
+})
+
+test('a name that arrives after the messages reaches them all', async () => {
+  const LATE = '120363000000000002@g.us'
+  await wa.importHistory(ACCOUNT, [
+    { key: { remoteJid: LATE, id: 'L1' }, participant: '100000000000003@lid', message: { conversation: 'ask @100000000000004 or @100000000000009' } },
+  ])
+  const thread = await threadOf(LATE)
+  assert.equal((await contactOf(LATE)).name, null, 'nobody has said yet')
+  const before = wa.people(thread.channel_ref)
+  assert.equal(before.chat, null)
+  assert.equal(before.speaker('100000000000003@lid', null), 'WhatsApp contact …0003')
+
+  await wa.learn(ACCOUNT, [
+    { id: LATE, subject: 'Suppliers' },
+    { id: '100000000000003@lid', notify: 'Dana' },
+    // The address book knows the number; only the group says whose privacy id that is.
+    { id: '6581110004@s.whatsapp.net', name: 'Eli Tan' },
+    { id: '100000000000004@lid', phoneNumber: '6581110004@s.whatsapp.net' },
+  ])
+  const after = wa.people(thread.channel_ref)
+  assert.equal(after.chat, 'Suppliers')
+  assert.equal(after.speaker('100000000000003@lid', null), 'Dana')
+  assert.equal(after.text('ask @100000000000004 or @100000000000009'), 'ask @Eli Tan or @100000000000009')
+  assert.equal((await contactOf(LATE)).name, 'Suppliers')
+  assert.equal((await threadOf(LATE)).group_subject, 'Suppliers')
+
+  // Renamed on the phone, so renamed here.
+  await wa.learn(ACCOUNT, [{ id: LATE, subject: 'Suppliers 2027' }])
+  assert.equal((await contactOf(LATE)).name, 'Suppliers 2027')
+})
+
+test('a name somebody typed is never replaced by one from WhatsApp', async () => {
+  const customers = await import('../src/server/customers.ts')
+  const contact = await contactOf(GROUP)
+  await customers.update(ws, contact.id, { name: 'Our launch team' })
+  await wa.learn(ACCOUNT, [{ id: GROUP, subject: 'Launch crew!!' }])
+  assert.equal((await contactOf(GROUP)).name, 'Our launch team')
+})
+
+test('a chat known only by a privacy id gets its name and number when they are known', async () => {
+  const LID = '100000000000007@lid'
+  await wa.handle(ACCOUNT, { key: { remoteJid: LID, id: 'P1', fromMe: true }, pushName: 'Me', message: { conversation: 'hello?' } })
+  assert.equal((await contactOf(LID)).name, null, 'our own name is not theirs')
+  assert.equal(wa.people((await threadOf(LID)).channel_ref).chat, null)
+
+  await wa.learn(ACCOUNT, [{ id: LID, phoneNumber: '6581110007@s.whatsapp.net' }])
+  assert.equal(wa.people((await threadOf(LID)).channel_ref).chat, '+6581110007')
+
+  await wa.learn(ACCOUNT, [{ id: '6581110007:3@s.whatsapp.net', name: 'Farah Lim' }])
+  assert.equal((await contactOf(LID)).name, 'Farah Lim')
+  assert.deepEqual([(await contactOf(LID)).first_name, (await contactOf(LID)).last_name], ['Farah', 'Lim'])
+})
+
+test('a group carrying the id of the account reading it is not mistaken for that account', async () => {
+  await wa.learn(ACCOUNT, [{ id: '120363000000000005@g.us', name: 'Book club', lid: '100000000000008@lid' }])
+  assert.equal(wa.people(`${ACCOUNT}:x`).speaker('100000000000008@lid', null), 'WhatsApp contact …0008')
+})
+
+test('a group message that does not say who wrote it does not rename the group', async () => {
+  const NAMELESS = '120363000000000008@g.us'
+  await wa.handle(ACCOUNT, { key: { remoteJid: NAMELESS, id: 'N1' }, pushName: 'Ben', message: { conversation: 'hi' } })
+  assert.equal((await contactOf(NAMELESS)).name, null)
+})
+
+test('what arrived while the app was closed is filed, files and all, and only recent chats are answered', async (t) => {
+  const files = await import('../src/server/attachments.ts')
+  const { one, run } = await import('../src/server/db.ts')
+  const [SLEPT, AGES, PHONE] = ['6581110030@s.whatsapp.net', '6581110031@s.whatsapp.net', '6581110032@s.whatsapp.net']
+  const at = (minutes, m) => ({ ...m, messageTimestamp: Math.floor(Date.now() / 1000) - minutes * 60 })
+  const photo = at(10, { key: { remoteJid: SLEPT, id: 'Z2' }, pushName: 'Kim', message: { imageMessage: { mimetype: 'image/png', fileLength: '10', caption: 'this one' } } })
+
+  const routed = await one(`SELECT b.id, b.mode FROM bot_channels c JOIN bots b ON b.id = c.bot_id WHERE c.channel = 'whatsapp' AND c.connection_ref = ?`, ACCOUNT)
+  assert.equal(routed.mode, 'live')
+  const outbox = fakeSocket(ACCOUNT)
+  const real = globalThis.fetch
+  process.env.AUTOBRICKS_API_KEY = 'test-key'
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ reply: 'Until six.', confidence: 0.9, handoff: false, handoff_reason: null, used_example: null, traits: [] }) } }] }), { headers: { 'content-type': 'application/json' } })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    await wa.arrived(ACCOUNT, {
+      type: 'append',
+      messages: [
+        // In no order, which is how they come.
+        photo,
+        at(900, message(SLEPT, 'are you open?', 'Z1')),
+        at(900, message(AGES, 'are you open?', 'Z5')),
+        at(20, message(PHONE, 'are you open?', 'Z6')),
+        at(15, message(PHONE, 'yes, until six', 'Z7', true)),
+        at(10, { ...inGroup(BEN, 'late night idea', 'Z3'), pushName: 'Ben' }),
+      ],
+    })
+    assert.equal((await threadOf(SLEPT)).status, 'human', 'a person has it until the rest is in')
+    // WhatsApp sends again what it is not sure we got.
+    await wa.arrived(ACCOUNT, { type: 'append', messages: [photo] })
+    t.mock.timers.tick(5_000)
+    t.mock.timers.reset()
+    for (let i = 0; i < 200 && (await threadOf(PHONE)).status !== 'bot'; i++) await new Promise((r) => setTimeout(r, 25))
+
+    const bodies = async (jid) => (await convo.messages(ws, (await threadOf(jid)).id)).map((m) => `${m.direction} ${m.body}`)
+    assert.deepEqual(await bodies(SLEPT), ['in are you open?', 'in this one', 'out Until six.'])
+    const said = await convo.messages(ws, (await threadOf(SLEPT)).id)
+    assert.equal((await files.forMessages(ws, said.map((m) => m.id))).length, 1)
+    assert.deepEqual(await bodies(AGES), ['in are you open?'])
+    assert.equal((await threadOf(AGES)).status, 'human')
+    assert.deepEqual(await bodies(PHONE), ['in are you open?', 'out yes, until six'], 'the owner already answered')
+    assert.ok((await bodies(GROUP)).includes('in late night idea'))
+    assert.deepEqual(outbox.map((o) => o.jid), [SLEPT], 'one reply, to the one chat that wanted it')
+
+    await wa.arrived(ACCOUNT, { type: 'notify', messages: [at(0, message(SLEPT, 'hello?', 'Z4'))] })
+    assert.equal(outbox.length, 2, 'and one arriving now is answered at once')
+  } finally {
+    globalThis.fetch = real
+    process.env.AUTOBRICKS_API_KEY = ''
+  }
+})
+
+test('names are saved beside the session, for the process that draws the page', async () => {
+  await new Promise((r) => setTimeout(r, 700))
+  const saved = JSON.parse(fs.readFileSync(path.join(ROOT, ACCOUNT, 'names.json'), 'utf8'))
+  assert.equal(saved[GROUP].name, 'Launch crew!!')
+  // A second copy of the module is the other process: nothing in memory, only the file.
+  const reader = await import('../src/server/channels/whatsapp.ts?reader')
+  assert.equal(reader.people(`${ACCOUNT}:${GROUP}`).chat, 'Launch crew!!')
+})
+
+test('connecting asks what every group is called', async () => {
+  const live = globalThis.__arloWa.get(ACCOUNT)
+  let asked = 0
+  const was = live.sock
+  live.sock = {
+    user: { id: '6591234567:1@s.whatsapp.net', lid: '100000000000099:1@lid', name: 'Support' },
+    groupFetchAllParticipating: async () => void asked++,
+  }
+  // As the session keeps it: the privacy id in the file's name, the number in the file.
+  fs.writeFileSync(path.join(ROOT, ACCOUNT, 'lid-mapping-100000000000055_reverse.json'), '"6581110055"')
+  await wa.onConnection(ACCOUNT, { connection: 'open' })
+  live.sock = was
+  assert.equal(asked, 1)
+  assert.equal(wa.people(`${ACCOUNT}:100000000000055@lid`).chat, '+6581110055')
+  assert.equal(wa.people(`${ACCOUNT}:x`).text('thanks @100000000000099'), 'thanks @Support')
+})
+
+test('groups filed before this lose the wrong name, and keep one somebody typed', async () => {
+  const { one, run } = await import('../src/server/db.ts')
+  const customers = await import('../src/server/customers.ts')
+  const sql = fs.readFileSync('migrations/086_whatsapp_names.sql', 'utf8')
+  const old = async (jid, name) => {
+    const c = await customers.identify(ws, { channel: 'whatsapp', externalId: jid, name })
+    const t = await convo.open(ws, c.id, 'whatsapp', `${ACCOUNT}:${jid}`)
+    await convo.setStatus(ws, t.id, 'human')
+    return { c, t }
+  }
+  const wrong = await old('120363000000000006@g.us', 'Gus Ong')
+  const typed = await old('120363000000000007@g.us', 'Hana')
+  await customers.update(ws, typed.c.id, { name: 'Hiking group' })
+  const person = await old('6581110008@s.whatsapp.net', 'Ivy')
+
+  await run(sql)
+  const now = async ({ c, t }) => [(await customers.get(ws, c.id)).name, (await convo.get(ws, t.id)).is_group, (await convo.get(ws, t.id)).status]
+  assert.deepEqual(await now(wrong), [null, true, 'bot'])
+  assert.deepEqual(await now(typed), ['Hiking group', true, 'bot'])
+  assert.deepEqual(await now(person), ['Ivy', false, 'human'])
+  assert.ok(await one(`SELECT 1 FROM workspaces WHERE id = ?`, ws))
 })

@@ -13,6 +13,7 @@ const db_ = await useSchema('llm')
 process.env.SECRET_KEY = 'test-secret-key-for-sealing-tokens'
 const auth = await import('../src/server/auth.ts')
 const llm = await import('../src/server/llm.ts')
+const providers = await import('../src/server/providers.ts')
 
 const ws = (await auth.provisionUser('llm@example.com')).workspaceId
 
@@ -26,6 +27,16 @@ function stub(content, usage) {
       headers: { 'content-type': 'application/json' },
     })
   }
+}
+/** Save a key the way Settings does, which tries it on the model list first. */
+async function link(key) {
+  globalThis.fetch = async () => new Response(JSON.stringify({ data: [{ id: 'autobricksai/gpt-4.1-mini' }] }))
+  await providers.connect(ws, 'autobricks', { key })
+}
+/** What Settings shows for Autobricks. */
+async function shown() {
+  const { connected, isDefault, fromEnv } = (await providers.cards(ws)).find((c) => c.id === 'autobricks')
+  return { connected, isDefault, fromEnv }
 }
 test.beforeEach(() => {
   requests = []
@@ -42,7 +53,7 @@ test('with no key anywhere there is no model, and nothing reaches the network', 
 })
 
 test('the workspace key is used, and it goes to Autobricks', async () => {
-  await auth.setProvider(ws, 'my-autobricks-key')
+  await link('my-autobricks-key')
   assert.equal(await llm.available(ws), true)
 
   stub('hi from autobricks', { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 })
@@ -67,7 +78,7 @@ test('the environment key answers only until a workspace saves its own', async (
   await llm.chat(ws, [{ role: 'user', content: 'hi' }])
   assert.equal(requests.at(-1).headers.authorization, 'Bearer from-the-environment')
 
-  await auth.setProvider(ws, 'saved-in-settings')
+  await link('saved-in-settings')
   stub('a')
   await llm.chat(ws, [{ role: 'user', content: 'hi' }])
   assert.equal(requests.at(-1).headers.authorization, 'Bearer saved-in-settings', 'the saved key wins')
@@ -80,32 +91,32 @@ test('Settings knows about a key it did not save', async () => {
    * nothing in it. Settings read the row, found it empty, and offered to "Paste your key"
    * while the bots were already answering on the one in the environment.
    *
-   * So `hasKey` has to mean what `resolveProvider` means. `fromEnv` is what the page needs to
+   * So `connected` has to mean what `resolve` means. `fromEnv` is what the page needs to
    * avoid the opposite lie — calling an environment key "saved encrypted here".
    */
   const { run } = await import('../src/server/db.ts')
   await run(`UPDATE workspaces SET autobricks_key_enc = NULL, llm_provider = 'default' WHERE id = ?`, ws)
 
   process.env.AUTOBRICKS_API_KEY = ''
-  assert.deepEqual(await auth.providerSettings(ws), { provider: 'default', hasKey: false, fromEnv: false })
+  assert.deepEqual(await shown(), { connected: false, isDefault: false, fromEnv: false })
 
   process.env.AUTOBRICKS_API_KEY = 'survived-the-rebuild'
   assert.deepEqual(
-    await auth.providerSettings(ws),
-    { provider: 'autobricks', hasKey: true, fromEnv: true },
+    await shown(),
+    { connected: true, isDefault: true, fromEnv: true },
     'a key only in the environment still counts as a key',
   )
 
-  await auth.setProvider(ws, 'pasted-in-settings')
+  await link('pasted-in-settings')
   assert.deepEqual(
-    await auth.providerSettings(ws),
-    { provider: 'autobricks', hasKey: true, fromEnv: false },
+    await shown(),
+    { connected: true, isDefault: true, fromEnv: false },
     'saving one makes it this workspace\'s own',
   )
 })
 
 test('the saved key is never readable in the clear', async () => {
-  await auth.setProvider(ws, 'a-real-secret')
+  await link('a-real-secret')
   const { one } = await import('../src/server/db.ts')
   const row = await one(`SELECT autobricks_key_enc FROM workspaces WHERE id = ?`, ws)
   assert.ok(row.autobricks_key_enc.startsWith('enc:'))
@@ -113,7 +124,7 @@ test('the saved key is never readable in the clear', async () => {
 
 test('a bot may name its own model, and anything blank falls back', async () => {
   process.env.AUTOBRICKS_MODEL = ''
-  await auth.setProvider(ws, 'ab-key')
+  await link('ab-key')
 
   stub('a')
   await llm.chat(ws, [{ role: 'user', content: 'hi' }])
@@ -143,7 +154,7 @@ function stubModels(data, status = 200) {
 }
 
 test('linking autobricks changes the list to that account s own catalogue', async () => {
-  await auth.setProvider(ws, 'ab-key')
+  await link('ab-key')
   stubModels([
     { id: 'autobricksai/gpt-4.1-mini', display_name: 'GPT-4.1 Mini', tier: 'budget' },
     { id: 'autobricksai/claude-opus-4.7', display_name: 'Claude Opus 4.7', tier: 'premium' },
@@ -161,7 +172,7 @@ test('linking autobricks changes the list to that account s own catalogue', asyn
 
 test('a dead catalogue call still offers something to pick', async () => {
   // Their API being down must leave the chatbot page usable rather than empty.
-  await auth.setProvider(ws, 'other-key')
+  await link('other-key')
   stubModels([], 500)
   const down = await llm.catalogue(ws)
   assert.equal(down.live, false)
@@ -170,7 +181,7 @@ test('a dead catalogue call still offers something to pick', async () => {
 })
 
 test('usage is summed, tokens and recency both', async () => {
-  await auth.setProvider(ws, 'ab-key')
+  await link('ab-key')
   const before = (await llm.usage(ws)).find((u) => u.provider === 'autobricks')?.tokens ?? 0
 
   stub('a', { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 })
@@ -214,6 +225,23 @@ test('a usage row says what the call was for, and which thread it belonged to', 
   assert.equal(rows[0].total_tokens, 440)
 })
 
+test('the first message of a thread still counts, before the thread is committed', async () => {
+  // Usage is written outside the caller's transaction, so it cannot see a thread opened inside
+  // it. The foreign key used to refuse the row, and the spend vanished with only a log line.
+  const { all, withWorkspace } = await import('../src/server/db.ts')
+  const customers = await import('../src/server/customers.ts')
+  const convo = await import('../src/server/conversations.ts')
+  process.env.AUTOBRICKS_API_KEY = 'shared-key'
+  stub('hi', { prompt_tokens: 700, completion_tokens: 7, total_tokens: 707 })
+  await withWorkspace({ workspaceId: ws }, async () => {
+    const who = await customers.identify(ws, { channel: 'web', externalId: 'spend-first' })
+    const thread = await convo.open(ws, who.id, 'web', 'spend-widget')
+    await llm.chat(ws, [{ role: 'user', content: 'hi' }], { conversationId: thread.id })
+  })
+  const rows = await all(`SELECT total_tokens FROM llm_usage WHERE workspace_id = ? ORDER BY id DESC LIMIT 1`, ws)
+  assert.equal(rows[0].total_tokens, 707)
+})
+
 test('a call that says nothing about itself still records, rather than being lost', async () => {
   // Attribution is worth having and is not worth losing a usage row over. An unlabelled call
   // is still money spent, and a total that quietly omits it is worse than one that admits it.
@@ -235,8 +263,8 @@ test('spend is attributed to the model that ran and the bot that owns the thread
   /*
    * Two questions the totals could not answer: which model ran, and whose bot spent it.
    *
-   * The model is recorded rather than derived because `modelFor()` overrides a bot's choice
-   * when it belongs to the other provider — so what was *asked for* and what *ran* differ in
+   * The model is recorded rather than derived because `resolve()` overrides a bot's choice
+   * when its provider has been switched off — so what was *asked for* and what *ran* differ in
    * exactly the case worth catching. The bot is derived, through the conversation, because
    * `conversations.bot_id` already holds that fact and a column here would be a third copy.
    */

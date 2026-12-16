@@ -22,6 +22,14 @@ export type Limit = {
 export const SIGN_IN: Limit = { max: 10, windowMs: 5 * 60_000 }
 /** Webhooks: a token is 256 bits, so this is about noise, not about guessing. */
 export const WEBHOOK: Limit = { max: 120, windowMs: 60_000 }
+
+/**
+ * The public chat widget. The visitor token is chosen by the caller, so a bucket keyed on it
+ * alone is no limit at all: a script mints a fresh token per request. These two cannot be
+ * minted: the caller's address, and the widget the key belongs to (a real key only).
+ */
+export const WIDGET_CALLER: Limit = { max: 60, windowMs: 60_000 }
+export const WIDGET_KEY: Limit = { max: 600, windowMs: 60_000 }
 /**
  * Outbound replies, per workspace. Two loops this stops: an agent answering its own
  * message, and a hostile sender running up the model bill or getting a WhatsApp number

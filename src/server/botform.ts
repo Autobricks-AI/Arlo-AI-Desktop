@@ -9,8 +9,8 @@ import * as bots from './bot.ts'
 import * as bases from './bases.ts'
 import * as email from './channels/email.ts'
 import * as telegram from './channels/telegram.ts'
-import * as whatsapp from './channels/whatsapp.ts'
 import * as web from './channels/web.ts'
+import * as whatsapp from './channels/whatsapp.ts'
 import * as lessons from './lessons.ts'
 import * as resources from './resources.ts'
 import * as catalogue from './catalogue.ts'
@@ -73,8 +73,8 @@ export async function options(workspaceId: number, forBotId?: number) {
     connections,
     bases: await bases.list(workspaceId),
     model: await available(workspaceId),
-    // Which models this workspace may pick, from whichever provider it is linked to. Read
-    // here rather than hardcoded in the form, so linking an Autobricks key changes the list.
+    // Which models this workspace may pick, from every provider it has switched on. Read here
+    // rather than hardcoded in the form, so connecting one changes the list.
     models: await modelCatalogue(workspaceId),
     // Per tool, so the settings page can say "needs setup" and name what is missing
     // rather than offering a switch that quietly does nothing.

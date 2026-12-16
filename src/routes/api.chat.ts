@@ -1,10 +1,10 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { handle } from '../server/agent'
-import { find, messages } from '../server/conversations'
-import { forMessages } from '../server/attachments'
-import { withWorkspace } from '../server/db'
-import { forKey } from '../server/channels/web'
-import { WEBHOOK, take } from '../server/throttle'
+import { handle } from '../server/agent.ts'
+import { find, messages } from '../server/conversations.ts'
+import { forMessages } from '../server/attachments.ts'
+import { withWorkspace } from '../server/db.ts'
+import { forKey } from '../server/channels/web.ts'
+import { WEBHOOK, WIDGET_CALLER, WIDGET_KEY, callerIp, take } from '../server/throttle.ts'
 
 /**
  * The web widget's endpoint.
@@ -21,7 +21,7 @@ import { WEBHOOK, take } from '../server/throttle'
  *                computer.
  *   no cookies   so `Access-Control-Allow-Origin: *` is safe. There is no ambient
  *                authority for another origin to borrow.
- *   rate limit   per visitor, before anything else happens.
+ *   rate limit   per caller, per widget and per visitor, before anything is filed.
  */
 
 const cors = {
@@ -115,13 +115,20 @@ export const Route = createFileRoute('/api/chat')({
         const text = (body.text ?? '').trim().slice(0, 4000)
         if (!text) return json({ error: 'Nothing to answer' }, 400)
 
-        // Counted per visitor before the workspace is even looked up, so a flood costs one
-        // upsert rather than a model call.
-        const wait = await take(`chat:${key}:${visitor}`, WEBHOOK)
-        if (wait) return json({ error: 'Too many messages. Slow down.' }, 429)
+        // Counted before the workspace is even looked up, so a flood costs one upsert rather
+        // than a model call. The visitor token is the caller's own choice and can be minted
+        // afresh on every request, so it is only the finest of three buckets: the address comes
+        // first, then (once the key is known to be real, so junk keys make no buckets) the
+        // widget, then the visitor.
+        const byCaller = await take(`chat-ip:${callerIp(request)}`, WIDGET_CALLER)
+        if (byCaller) return json({ error: 'Too many messages. Slow down.' }, 429)
 
         const widget = await forKey(key)
         if (!widget) return json({ error: 'Unknown widget key' }, 404)
+
+        const byWidget = await take(`chat-key:${widget.id}`, WIDGET_KEY)
+        const wait = byWidget || (await take(`chat:${key}:${visitor}`, WEBHOOK))
+        if (wait) return json({ error: 'Too many messages. Slow down.' }, 429)
         const workspaceId = widget.workspace_id
 
         return withWorkspace({ workspaceId }, async () => {
